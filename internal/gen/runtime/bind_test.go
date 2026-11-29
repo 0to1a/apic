@@ -129,6 +129,13 @@ func TestTopicParamsAndBuildTopic(t *testing.T) {
 	if len(got) != 2 || got["id"] != "42" || got["part"] != "a b" {
 		t.Fatalf("topicParams = %v", got)
 	}
+	short := topicParams("devices/{id}/x/{part}", "devices")
+	err := BindMessage(short, nil, &struct {
+		ID string `topic:"id" json:"-"`
+	}{})
+	if st, ok := err.(*Status); !ok || st.Code != InvalidArgument || st.Details["topic.id"] == nil {
+		t.Fatalf("mismatched topic: params %v, err %v; want InvalidArgument with topic.id", short, err)
+	}
 	topic, err := buildTopic("devices/{id}/command", map[string]string{"id": "42"})
 	if err != nil || topic != "devices/42/command" {
 		t.Fatalf("buildTopic = %q, %v", topic, err)

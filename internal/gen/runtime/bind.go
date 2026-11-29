@@ -154,12 +154,13 @@ func BindMessage(params map[string]string, payload []byte, dst any) error {
 }
 
 // topicParams reads each {name} level of pattern from topic, a concrete
-// topic matched by pattern's filter (so it has the same number of levels).
+// topic matched by pattern's filter. A level topic doesn't have is left out,
+// so BindMessage reports it as a missing topic.<name>.
 func topicParams(pattern, topic string) map[string]string {
 	params := map[string]string{}
 	levels := strings.Split(topic, "/")
 	for i, l := range strings.Split(pattern, "/") {
-		if strings.HasPrefix(l, "{") {
+		if strings.HasPrefix(l, "{") && i < len(levels) {
 			params[l[1:len(l)-1]] = levels[i]
 		}
 	}

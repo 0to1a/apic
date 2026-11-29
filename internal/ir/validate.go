@@ -212,7 +212,7 @@ func Validate(c *contract.Contract) []error {
 		in     []contract.MQTTTopic
 		prefix string
 	}{{"subscribe", c.MQTT.Subscribe, ""}, {"publish", c.MQTT.Publish, "Publish"}} {
-		seenTopics := map[string]bool{}
+		seenFilters := map[string]string{} // broker filter -> first topic
 		for _, t := range dir.in {
 			where := fmt.Sprintf("mqtt %s %q", dir.name, t.Topic)
 			bad := func(msg, suggestion string) {
@@ -222,10 +222,19 @@ func Validate(c *contract.Contract) []error {
 				bad("topic must not be empty", "")
 				continue
 			}
-			if seenTopics[t.Topic] {
-				bad("duplicate topic", "each topic may appear once per direction")
+			if strings.HasPrefix(t.Topic, "$") {
+				bad("topics starting with $ are reserved ($SYS, $share)", "remove the leading $")
 			}
-			seenTopics[t.Topic] = true
+			// Topics differing only in param names subscribe to the same filter:
+			// one handler would never run behind an external broker.
+			filter := mqttFilter(t.Topic)
+			if first, dup := seenFilters[filter]; dup && first == t.Topic {
+				bad("duplicate topic", "each topic may appear once per direction")
+			} else if dup {
+				bad(fmt.Sprintf("same filter %q as %q", filter, first), "merge them into one entry")
+			} else {
+				seenFilters[filter] = t.Topic
+			}
 
 			seenParams := map[string]bool{}
 			for _, level := range strings.Split(t.Topic, "/") {

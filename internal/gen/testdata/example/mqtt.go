@@ -16,6 +16,9 @@ import (
 // MQTTUser is one entry of the embedded broker's static user ledger.
 type MQTTUser = mqtt.User
 
+// MQTTACLRule grants an MQTTUser read and/or write access to a topic filter.
+type MQTTACLRule = mqtt.ACLRule
+
 // MQTTWill is the message the broker publishes if this client disconnects
 // abnormally (external mode).
 type MQTTWill = mqtt.Will
@@ -37,7 +40,7 @@ type MQTTConfig struct {
 
 	// External
 	ClientID, Username, Password string        // ClientID "" = "service-<random>", clean start
-	SessionExpiry                time.Duration // 0 = clean start
+	SessionExpiry                time.Duration // 0 = clean start; ignored when ClientID is ""
 	Will                         *MQTTWill
 }
 
@@ -72,28 +75,39 @@ func OpenMQTT(ctx context.Context, cfg MQTTConfig, opts ...Option) (*MQTT, error
 		}
 		return &MQTT{conn: b, cfg: c}, nil
 	}
-	id := cfg.ClientID
+	cc, err := mqttClientConfig(cfg, c.Logger)
+	if err != nil {
+		return nil, err
+	}
+	cl, err := mqtt.Dial(ctx, cc)
+	if err != nil {
+		return nil, err
+	}
+	return &MQTT{conn: cl, cfg: c}, nil
+}
+
+// mqttClientConfig maps cfg onto the client config. An empty ClientID gets a
+// random "service-<8 hex>" and a clean start: no later process
+// could resume a session under that ID, so SessionExpiry is ignored.
+func mqttClientConfig(cfg MQTTConfig, logger Logger) (mqtt.ClientConfig, error) {
+	id, expiry := cfg.ClientID, cfg.SessionExpiry
 	if id == "" {
 		var r [4]byte
 		if _, err := rand.Read(r[:]); err != nil {
-			return nil, err
+			return mqtt.ClientConfig{}, err
 		}
-		id = "service-" + hex.EncodeToString(r[:])
+		id, expiry = "service-"+hex.EncodeToString(r[:]), 0
 	}
-	cl, err := mqtt.Dial(ctx, mqtt.ClientConfig{
+	return mqtt.ClientConfig{
 		URL:           cfg.URL,
 		ClientID:      id,
 		Username:      cfg.Username,
 		Password:      cfg.Password,
 		TLS:           cfg.TLS,
-		SessionExpiry: cfg.SessionExpiry,
+		SessionExpiry: expiry,
 		Will:          cfg.Will,
-		Logger:        c.Logger,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &MQTT{conn: cl, cfg: c}, nil
+		Logger:        logger,
+	}, nil
 }
 
 // Close stops the embedded broker or disconnects from the external one.

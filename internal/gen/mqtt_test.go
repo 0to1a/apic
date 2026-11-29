@@ -186,6 +186,23 @@ func (l *logs) String() string {
 	return strings.Join(l.lines, "\n")
 }
 
+// A generated client ID can never be resumed, so it must not leave a
+// persistent session behind: clean start, whatever SessionExpiry says.
+func TestMQTTClientConfig(t *testing.T) {
+	cc, err := mqttClientConfig(MQTTConfig{URL: "tcp://x", SessionExpiry: time.Hour}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(cc.ClientID, "service-") || len(cc.ClientID) != len("service-")+8 || cc.SessionExpiry != 0 {
+		t.Fatalf("generated ID config = %q, expiry %v; want service-<8 hex>, 0", cc.ClientID, cc.SessionExpiry)
+	}
+	cc, err = mqttClientConfig(MQTTConfig{URL: "tcp://x", ClientID: "app-1", SessionExpiry: time.Hour}, nil)
+	if err != nil || cc.ClientID != "app-1" || cc.SessionExpiry != time.Hour {
+		t.Fatalf("explicit ID config = %q, expiry %v, %v", cc.ClientID, cc.SessionExpiry, err)
+	}
+	_ = MQTTUser{Rules: []MQTTACLRule{{Filter: "devices/#", Read: true}}}
+}
+
 func TestMQTT(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
