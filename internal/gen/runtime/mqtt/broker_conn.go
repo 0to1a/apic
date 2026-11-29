@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,6 +32,7 @@ type brokerConn struct {
 	user    *User                     // ledger user whose Rules apply, or nil
 	sess    *session                  // set by attach
 	aliases [topicAliasMax + 1]string // inbound Topic Aliases by number (§3.3.2.3.4); read loop only
+	waiting atomic.Int32              // acks waiting for in-process handlers (ackAfter)
 
 	mu        sync.Mutex
 	queue     []Packet // nil entry: close without sending DISCONNECT
@@ -167,7 +169,8 @@ func (c *brokerConn) handle(p Packet) bool {
 	case *Subscribe:
 		c.subscribe(p)
 	case *Disconnect:
-		return false // Task 6: will (0x04 keeps it), Session Expiry change and its 0x82 case
+		c.disconnect(p)
+		return false
 	case *Auth:
 		c.fail(BadAuthenticationMethod, errors.New("AUTH without enhanced authentication")) // §3.15
 		return false
@@ -255,7 +258,10 @@ func (c *brokerConn) writeLoop() {
 				c.mu.Unlock()
 				return
 			}
-			if _, final := p.(*Disconnect); final {
+			switch p.(type) {
+			case *Publish:
+				c.b.sent.Add(1)
+			case *Disconnect:
 				return
 			}
 		}

@@ -9,9 +9,10 @@ import (
 // subscription is one session's subscription to one topic filter, stored in
 // Broker.subs under (filter, Client ID).
 type subscription struct {
-	s    *session
-	opts SubscribeFilter
-	id   uint32 // Subscription Identifier, 0 for none
+	s     *session
+	opts  SubscribeFilter
+	id    uint32        // Subscription Identifier, 0 for none
+	local []localTarget // in-process handlers (s is b.local); never modified once stored
 }
 
 // shareGroup is the round-robin state of one $share/{group}/{filter}.
@@ -27,7 +28,9 @@ func (c *brokerConn) route(p Packet) bool {
 		s := c.sess
 		s.mu.Lock()
 		_, ok := s.inbound[p.PacketID]
-		delete(s.inbound, p.PacketID) // the id is free again [MQTT-4.3.3-12]
+		if s.conn == c { // a taken-over connection leaves the session alone
+			delete(s.inbound, p.PacketID) // the id is free again [MQTT-4.3.3-12]
+		}
 		s.mu.Unlock()
 		code := Success
 		if !ok {
@@ -35,7 +38,7 @@ func (c *brokerConn) route(p Packet) bool {
 		}
 		c.enqueue(&Pubcomp{PacketID: p.PacketID, ReasonCode: code}) // [MQTT-4.3.3-11]
 	case *Puback, *Pubrec, *Pubcomp:
-		c.sess.acked(p)
+		c.sess.acked(c, p)
 	case *Unsubscribe:
 		c.unsubscribe(p)
 	}
@@ -75,26 +78,38 @@ func (c *brokerConn) publish(p *Publish) bool {
 		return false
 	}
 	code := Success
+	var m *message
+	var local []localTarget
 	switch {
 	case dup: // resent before PUBREL: ack again, don't route again [MQTT-4.3.3-10]
 	case strings.HasPrefix(p.Topic, "$"):
 		code = TopicNameInvalid // reserved for the server (§4.7.2, notes §5.1)
 	case !c.allowed(p.Topic, true):
 		code = NotAuthorized
-	case c.b.publish(newMessage(p, c.id)) == 0:
-		code = NoMatchingSubscribers
+	default:
+		m = newMessage(p, c.id)
+		var n int
+		n, local = c.b.publish(m)
+		c.b.received.Add(1)
+		if n == 0 {
+			code = NoMatchingSubscribers
+		}
 	}
+	var ack Packet
 	switch p.QoS {
 	case 1:
-		c.enqueue(&Puback{PacketID: p.PacketID, ReasonCode: code}) // [MQTT-4.3.2-4]
+		ack = &Puback{PacketID: p.PacketID, ReasonCode: code} // [MQTT-4.3.2-4]
 	case 2:
 		if code < 0x80 {
 			s.mu.Lock()
-			s.inbound[p.PacketID] = struct{}{} // recorded before PUBREC leaves (notes §5.4)
+			if s.conn == c {
+				s.inbound[p.PacketID] = struct{}{} // recorded before routing finishes and PUBREC leaves (notes §5.4)
+			}
 			s.mu.Unlock()
 		}
-		c.enqueue(&Pubrec{PacketID: p.PacketID, ReasonCode: code}) // [MQTT-4.3.3-8]
+		ack = &Pubrec{PacketID: p.PacketID, ReasonCode: code} // [MQTT-4.3.3-8]
 	}
+	c.ackAfter(p.Topic, m, local, ack) // after the in-process handlers (R5)
 	return true
 }
 
@@ -116,15 +131,17 @@ func newMessage(p *Publish, from string) *message {
 	return m
 }
 
-// publish routes m to every matching subscription and returns how many
-// sessions it was given to (a session refusing it on the read re-check still
-// counts). Matching, merging and the shared-member order are decided under
+// publish routes m to every matching network subscription and returns how
+// many sessions it was given to (a session refusing it on the read re-check
+// still counts; the in-process subscriptions count as one) and the in-process
+// handlers it matched, which the caller submits to the dispatcher with no lock
+// held (see deliverLocal). Matching, merging and the shared-member order are decided under
 // routeMu, and non-shared deliveries are appended to their sessions' inboxes
 // there, which fixes their order: each publisher's in sequence
 // [MQTT-4.6.0-5], retained-on-subscribe before later live ones (notes §7.3).
 // The read ACL check and delivery run after routeMu is released, so no user
 // callback runs under a broker lock and nothing blocks on a client.
-func (b *Broker) publish(m *message) int {
+func (b *Broker) publish(m *message) (n int, local []localTarget) {
 	b.routeMu.Lock()
 	if m.retain {
 		if len(m.payload) == 0 {
@@ -139,6 +156,10 @@ func (b *Broker) publish(m *message) int {
 	merged := map[*session]*delivery{}
 	for _, e := range match.subs {
 		sub := e.val
+		if sub.local != nil {
+			local = append(local, sub.local...)
+			continue
+		}
 		if sub.opts.NoLocal && sub.s.id == m.from {
 			continue // [MQTT-3.8.3-3]
 		}
@@ -170,16 +191,20 @@ func (b *Broker) publish(m *message) int {
 	for s := range merged {
 		s.drain()
 	}
-	n := len(merged)
+	n = len(merged)
+	if local != nil {
+		n++
+	}
 	for _, members := range groups {
-		for _, sub := range members { // exactly one member: the first that may read it and accepts it (§4.8.2)
-			if sub.s.conn.allowed(m.topic, false) && sub.s.deliver(sub.delivery(m, m.retain)) {
+		// Exactly one member: the first that is online, may read it and accepts it (§4.8.2).
+		for _, sub := range members {
+			if sub.s.allowed(m.topic) && sub.s.deliver(sub.delivery(m, m.retain)) {
 				n++
 				break
 			}
 		}
 	}
-	return n
+	return n, local
 }
 
 // delivery is m as this subscription receives it; retain is the RETAIN flag
@@ -215,7 +240,7 @@ func (c *brokerConn) subscribe(p *Subscribe) {
 	b.routeMu.Lock()
 	var retained []delivery
 	for i, f := range p.Filters {
-		if codes[i] >= 0x80 || c.sess.ended {
+		if codes[i] >= 0x80 || !c.owns() {
 			continue
 		}
 		sub := subscription{s: c.sess, opts: f, id: subID}
@@ -254,7 +279,7 @@ func (c *brokerConn) unsubscribe(p *Unsubscribe) {
 		switch {
 		case !validTopicFilter(f):
 			codes[i] = TopicFilterInvalid
-		case c.sess.ended || !c.b.removeSub(c.sess, f): // ended: taken over, the ID's entries are the new session's
+		case !c.owns() || !c.b.removeSub(c.sess, f): // taken over: the ID's entries are the new owner's
 			codes[i] = NoSubscriptionExisted
 		}
 	}
@@ -295,14 +320,6 @@ func (b *Broker) removeSub(s *session, filter string) bool {
 	return true
 }
 
-// endSession removes s from routing. Called when the session ends: for now
-// with its connection (detach) or when another connection takes its Client
-// ID over (attach), before the new session can subscribe.
-func (b *Broker) endSession(s *session) {
-	b.routeMu.Lock()
-	defer b.routeMu.Unlock()
-	s.ended = true
-	for f := range s.filters {
-		b.removeSub(s, f)
-	}
-}
+// owns reports whether c is still the connection of its session, which a
+// taken-over connection still handling a packet is not. b.routeMu is held.
+func (c *brokerConn) owns() bool { return !c.sess.ended && c.sess.conn == c }

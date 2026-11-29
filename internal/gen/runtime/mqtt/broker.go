@@ -1,12 +1,15 @@
 package mqtt
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"log"
 	"net"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -48,15 +51,27 @@ type Broker struct {
 	cfg BrokerConfig
 	log Logger
 
-	mu      sync.Mutex
-	started bool
-	closed  bool
-	tcp     net.Listener
-	lns     []net.Listener
-	pending map[net.Conn]struct{}  // accepted sockets whose CONNECT is not yet accepted
-	conns   map[string]*brokerConn // connected clients by Client ID
-	wg      sync.WaitGroup         // accept loops and connection goroutines
-	down    chan struct{}          // closed when Close has finished
+	mu       sync.Mutex
+	started  bool
+	closed   bool
+	tcp      net.Listener
+	lns      []net.Listener
+	pending  map[net.Conn]struct{}  // accepted sockets whose CONNECT is not yet accepted
+	conns    map[string]*brokerConn // connected clients by Client ID
+	sessions map[string]*session    // every session, connected or not, by Client ID
+	wg       sync.WaitGroup         // accept loops, connection goroutines, $SYS
+	down     chan struct{}          // closed when Close has finished
+	since    time.Time              // Start time, for $SYS uptime
+
+	ctx    context.Context // cancelled by Close: unblocks dispatcher submits
+	cancel context.CancelFunc
+
+	// In-process side (broker_local.go): one dispatcher for every local
+	// subscription (R13); b.local is their session in b.subs.
+	disp  *dispatcher
+	local *session
+
+	received, sent atomic.Int64 // application messages, for $SYS
 
 	// Routing state. Lock order: b.mu, then routeMu, then session.mu, then
 	// brokerConn.mu. Nothing under routeMu or session.mu blocks on a client
@@ -65,6 +80,8 @@ type Broker struct {
 	subs     subtree[subscription]
 	retained map[string]*message    // by topic
 	shares   map[string]*shareGroup // by "$share/{group}/{filter}"
+	// In-process subscriptions by filter; the same values are in subs.
+	localSubs map[string]subscription
 }
 
 // NewBroker validates cfg, applies defaults and returns a broker that is not
@@ -102,15 +119,21 @@ func NewBroker(cfg BrokerConfig) (*Broker, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = log.Default()
 	}
-	return &Broker{
-		cfg:      cfg,
-		log:      cfg.Logger,
-		pending:  map[net.Conn]struct{}{},
-		conns:    map[string]*brokerConn{},
-		down:     make(chan struct{}),
-		retained: map[string]*message{},
-		shares:   map[string]*shareGroup{},
-	}, nil
+	b := &Broker{
+		cfg:       cfg,
+		log:       cfg.Logger,
+		pending:   map[net.Conn]struct{}{},
+		conns:     map[string]*brokerConn{},
+		sessions:  map[string]*session{},
+		down:      make(chan struct{}),
+		retained:  map[string]*message{},
+		shares:    map[string]*shareGroup{},
+		localSubs: map[string]subscription{},
+	}
+	b.ctx, b.cancel = context.WithCancel(context.Background())
+	b.disp = newDispatcher(runtime.GOMAXPROCS(0), localQueue, b.runLocal, b.log)
+	b.local = &session{b: b, filters: map[string]struct{}{}} // ID "": never a network Client ID (an empty one is assigned)
+	return b, nil
 }
 
 // Start binds the listeners and returns once they accept connections.
@@ -143,10 +166,13 @@ func (b *Broker) Start() error {
 		b.lns = append(b.lns, ln)
 	}
 	b.started = true
+	b.since = time.Now()
 	for _, ln := range b.lns {
 		b.wg.Add(1)
 		go b.accept(ln)
 	}
+	b.wg.Add(1)
+	go b.sysLoop()
 	return nil
 }
 
@@ -161,9 +187,11 @@ func (b *Broker) Addr() net.Addr {
 }
 
 // Close stops the listeners, sends DISCONNECT 0x8B (Server shutting down) to
-// every connected client and returns once all connections are closed, also
-// when called again or concurrently. Each connection gets at most writeTimeout
-// to flush its DISCONNECT.
+// every connected client and returns once all connections are closed and the
+// in-process handlers have finished, also when called again or concurrently.
+// Each connection gets at most writeTimeout to flush its DISCONNECT. Wills are
+// not published on shutdown (§3.1.2.5 allows deferring them); sessions keep
+// theirs.
 func (b *Broker) Close() error {
 	b.mu.Lock()
 	if b.closed {
@@ -172,6 +200,10 @@ func (b *Broker) Close() error {
 		return nil
 	}
 	b.closed = true
+	b.cancel()
+	for _, s := range b.sessions {
+		s.stopTimers()
+	}
 	for _, ln := range b.lns {
 		ln.Close()
 	}
@@ -183,6 +215,7 @@ func (b *Broker) Close() error {
 	}
 	b.mu.Unlock()
 	b.wg.Wait()
+	b.disp.close()
 	close(b.down)
 	return nil
 }
@@ -209,44 +242,5 @@ func (b *Broker) accept(ln net.Listener) {
 		b.wg.Add(1)
 		b.mu.Unlock()
 		go b.serve(nc)
-	}
-}
-
-// attach registers c under its Client ID once its CONNECT is accepted, taking
-// over any connection already using that ID [MQTT-3.1.4-3], and queues ack as
-// the connection's first packet [MQTT-3.2.0-1]. It returns the CONNACK reason
-// code to refuse with, or Success.
-//
-// Task 6 hooks session lookup (Clean Start, Session Present) in here; the old
-// connection's teardown runs asynchronously and detach ignores it once
-// replaced.
-func (b *Broker) attach(c *brokerConn, ack *Connack) ReasonCode {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	old := b.conns[c.id]
-	switch {
-	case b.closed:
-		return ServerUnavailable
-	case old == nil && len(b.conns) >= b.cfg.MaxClients:
-		return QuotaExceeded
-	}
-	if old != nil {
-		old.shutdown(SessionTakenOver)
-		b.endSession(old.sess)
-	}
-	c.sess = newSession(b, c)
-	c.enqueue(ack)
-	b.conns[c.id] = c
-	delete(b.pending, c.nc)
-	return Success
-}
-
-// detach unregisters c unless another connection has taken its Client ID over.
-func (b *Broker) detach(c *brokerConn) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.conns[c.id] == c {
-		delete(b.conns, c.id)
-		b.endSession(c.sess)
 	}
 }

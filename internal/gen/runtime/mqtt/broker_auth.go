@@ -38,14 +38,28 @@ func (b *Broker) login(clientID, username string, password []byte) (bool, *User)
 // name, so rule "a/+" admits filter "a/#"; that is only early feedback, as
 // read permission is re-checked per delivered topic (session.drain, and before a shared pick).
 func (c *brokerConn) allowed(topic string, write bool) bool {
+	return c.b.allowed(c.ident(), topic, write)
+}
+
+// ident is the identity ACL decisions are made for: a connection's, or a
+// session's (that of its last connection) once offline.
+type ident struct {
+	id, username string
+	user         *User // ledger user whose Rules apply, or nil
+}
+
+func (c *brokerConn) ident() ident { return ident{c.id, c.connect.Username, c.user} }
+
+// allowed is brokerConn.allowed for any identity.
+func (b *Broker) allowed(who ident, topic string, write bool) bool {
 	_, topic, _ = splitShare(topic)
-	if u := c.user; u != nil && len(u.Rules) > 0 && !slices.ContainsFunc(u.Rules, func(r ACLRule) bool {
+	if u := who.user; u != nil && len(u.Rules) > 0 && !slices.ContainsFunc(u.Rules, func(r ACLRule) bool {
 		return (write && r.Write || !write && r.Read) && matchTopic(r.Filter, topic)
 	}) {
 		return false
 	}
-	acl := c.b.cfg.ACL
-	return acl == nil || c.b.callUser("ACL", func() bool { return acl(c.id, c.connect.Username, topic, write) })
+	acl := b.cfg.ACL
+	return acl == nil || b.callUser("ACL", func() bool { return acl(who.id, who.username, topic, write) })
 }
 
 // callUser runs a user callback, treating a panic as a refusal so a bug in it

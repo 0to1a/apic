@@ -1,6 +1,11 @@
 package mqtt
 
 import (
+	"cmp"
+	"errors"
+	"math"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -19,6 +24,9 @@ const (
 
 // timeNow is the clock for Message Expiry; tests replace it.
 var timeNow = time.Now
+
+// intervalUnit is one second of Session Expiry and Will Delay; tests shorten it.
+var intervalUnit = time.Second
 
 // message is a routed PUBLISH in connection-neutral form (notes §2.4). The
 // per-delivery pieces (QoS, RETAIN, packet id, Subscription Identifiers,
@@ -67,22 +75,28 @@ func (d delivery) size() int {
 // session is the MQTT session of one Client ID (§4.1): its subscriptions,
 // outbound QoS > 0 messages (held and in flight) and inbound QoS 2 packet ids.
 // Everything that must survive the connection lives here, not in brokerConn,
-// whose writer drops what is still queued when it closes.
-//
-// For now a session lives exactly as long as its connection; Task 6 adds
-// Session Expiry, resume (resend inflight in seq order, then pump) and an
-// in-process subscriber, which goes through the same push/drain/deliver/pump
-// path with a Handler in place of conn.
+// whose writer drops what is still queued when it closes. A session outlives
+// its connection while Session Expiry allows (attach, detach); its state is
+// plain data, for DataDir snapshots.
 type session struct {
-	b    *Broker
-	id   string
-	conn *brokerConn // attached connection
+	b  *Broker
+	id string
+	// Attached connection, nil while offline. Written with b.routeMu and
+	// s.mu held, so either lock is enough to read it.
+	conn *brokerConn
+
+	// Guarded by b.mu.
+	expiry uint32        // Session Expiry Interval, seconds (§3.1.2.11.2)
+	will   *Publish      // Will Message not yet published or discarded (§3.1.2.5)
+	gen    uint64        // bumped on attach and detach; older timers do nothing
+	timers []*time.Timer // will delay and expiry while offline
 
 	// Guarded by b.routeMu.
 	filters map[string]struct{} // this session's subscriptions in b.subs
 	ended   bool                // removed from routing; takes no new subscriptions
 
 	mu       sync.Mutex
+	who      ident              // ACL identity of the last connection
 	inbox    []delivery         // routed, read permission not yet checked; see drain
 	draining bool               // a goroutine is in drain
 	pending  []delivery         // QoS > 0 waiting for send quota, FIFO
@@ -90,26 +104,44 @@ type session struct {
 	inflight map[uint16]*flight // outbound, by packet id
 	seq      uint64
 	lastID   uint16
+	resend   []uint16            // in-flight ids to resend with DUP on resume, in seq order, as quota allows
 	quota    int                 // send quota left: Receive Maximum [MQTT-4.9.0-1], capped by MaxQueued
+	maxQuota int                 // the connection's initial send quota; quota never exceeds it
 	dropped  int                 // messages discarded for lack of room or size
+	overflow bool                // offline drops already logged since the last attach
 	inbound  map[uint16]struct{} // inbound QoS 2 ids awaiting PUBREL (§4.3.3)
 }
 
 func newSession(b *Broker, c *brokerConn) *session {
+	s := &session{
+		b: b, id: c.id, conn: c, who: c.ident(),
+		filters:  map[string]struct{}{},
+		inflight: map[uint16]*flight{},
+		inbound:  map[uint16]struct{}{},
+	}
+	s.maxQuota = sendQuota(c)
+	s.quota = s.maxQuota
+	return s
+}
+
+// sendQuota is c's initial send quota: its Receive Maximum, capped by
+// MaxQueued. Unacknowledged messages sit on the socket queue or in the
+// client; the cap keeps a non-reading client's socket queue at MaxQueued
+// QoS > 0 PUBLISHes. The rest wait in pending.
+func sendQuota(c *brokerConn) int {
 	quota := 65535 // absent Receive Maximum (§3.1.2.11.3)
 	if rm := c.connect.Properties.ReceiveMaximum; rm != nil {
 		quota = int(*rm)
 	}
-	return &session{
-		b: b, id: c.id, conn: c,
-		filters:  map[string]struct{}{},
-		inflight: map[uint16]*flight{},
-		inbound:  map[uint16]struct{}{},
-		// Unacknowledged messages sit on the socket queue or in the client;
-		// bounding them by MaxQueued too keeps a non-reading client's socket
-		// queue at MaxQueued QoS > 0 PUBLISHes. The rest wait in pending.
-		quota: min(quota, b.cfg.MaxQueued),
-	}
+	return min(quota, c.b.cfg.MaxQueued)
+}
+
+// allowed reports whether the session may read topic (see Broker.allowed).
+func (s *session) allowed(topic string) bool {
+	s.mu.Lock()
+	who := s.who
+	s.mu.Unlock()
+	return s.b.allowed(who, topic, false)
 }
 
 // push appends d to the inbox. Routing calls it under b.routeMu, which fixes
@@ -132,69 +164,109 @@ func (s *session) drain() {
 		return
 	}
 	s.draining = true
-	over := false
+	var notes []string
 	for len(s.inbox) > 0 {
 		d := s.inbox[0]
 		s.inbox[0] = delivery{}
 		s.inbox = s.inbox[1:]
+		who := s.who
 		s.mu.Unlock()
-		ok := s.conn.allowed(d.m.topic, false)
+		ok := s.b.allowed(who, d.m.topic, false)
 		s.mu.Lock()
 		if ok {
-			_, o := s.deliverLocked(d)
-			over = over || o
+			if _, note := s.deliverLocked(d); note != "" {
+				notes = append(notes, note)
+			}
 		}
 	}
 	s.draining = false
 	s.mu.Unlock()
-	s.logOver(over)
+	for _, note := range notes {
+		s.logNote(note)
+	}
 }
 
 // deliver queues d for the client without blocking and reports whether it
-// was accepted (see deliverLocked).
+// was accepted (see deliverLocked). An offline session refuses: it is for a
+// shared subscription's pick, which skips offline members.
 func (s *session) deliver(d delivery) bool {
 	s.mu.Lock()
-	ok, over := s.deliverLocked(d)
+	ok, note := s.conn != nil, ""
+	if ok {
+		ok, note = s.deliverLocked(d)
+	}
 	s.mu.Unlock()
-	s.logOver(over)
+	s.logNote(note)
 	return ok
 }
 
-// deliverLocked queues d with s.mu held. QoS 0 goes straight to the
-// connection and is refused when its queue is full. QoS > 0 waits in pending
-// until the send quota allows it; over the held limits it is refused and the
-// client is disconnected with 0x97 (over reports that).
-func (s *session) deliverLocked(d delivery) (ok, over bool) {
+// deliverLocked queues d with s.mu held and returns what to log once s.mu is
+// released. QoS 0 goes straight to the connection and is refused when its
+// queue is full or the session is offline. QoS > 0 waits in pending until the
+// send quota allows it. Over the held limits, a connected client is
+// disconnected with 0x97 and d refused; an offline session, with nobody to
+// disconnect, drops its oldest pending messages to make room (notes §9).
+func (s *session) deliverLocked(d delivery) (ok bool, note string) {
 	if d.qos == 0 {
+		if s.conn == nil {
+			return false, ""
+		}
 		if p := s.packet(d, 0); p != nil && !s.conn.enqueue(p) {
 			s.dropped++
-			return false, false
+			return false, ""
 		}
-		return true, false
+		return true, ""
 	}
-	if len(s.pending) >= s.b.cfg.MaxQueued*heldPerQueued || s.held+d.size() > heldPerMaxPacket*int(s.b.cfg.MaxPacketSize) {
+	over := func() bool {
+		return len(s.pending) >= s.b.cfg.MaxQueued*heldPerQueued || s.held+d.size() > heldPerMaxPacket*int(s.b.cfg.MaxPacketSize)
+	}
+	if s.conn == nil && over() {
+		for len(s.pending) > 0 && over() {
+			s.held -= s.pending[0].size()
+			s.pending[0] = delivery{}
+			s.pending = s.pending[1:]
+			s.dropped++
+		}
+		if !s.overflow {
+			s.overflow = true
+			note = "offline queue full, dropping the oldest messages"
+		}
+	}
+	if over() { // online, or in-flight messages alone fill the budget
 		s.dropped++
-		// Task 6: an offline session drops instead. over is true only for the
-		// packet that starts the disconnect.
-		return false, s.conn.enqueue(&Disconnect{ReasonCode: QuotaExceeded})
+		if s.conn != nil && s.conn.enqueue(&Disconnect{ReasonCode: QuotaExceeded}) { // true only for the first
+			note = "too many unacknowledged messages, disconnecting with 0x97"
+		}
+		return false, note
 	}
 	s.held += d.size()
 	s.pending = append(s.pending, d)
 	s.pump()
-	return true, false
+	return true, note
 }
 
-// logOver logs a held-limit disconnect; called without s.mu (Logger is user code).
-func (s *session) logOver(over bool) {
-	if over {
-		s.b.log.Printf("mqtt: client %q: too many unacknowledged messages, disconnecting with 0x97", s.id)
+// logNote logs note unless empty; called without s.mu (Logger is user code).
+func (s *session) logNote(note string) {
+	if note != "" {
+		s.b.log.Printf("mqtt: client %q: %s", s.id, note)
 	}
 }
 
-// pump sends pending messages while there is send quota [MQTT-4.9.0-2].
-// Packet ids are assigned here, not when routed (notes §11). s.mu is held.
+// pump sends what waits while there is send quota [MQTT-4.9.0-2]: first the
+// in-flight messages to resend after resume, then pending ones. Packet ids
+// are assigned here, not when routed (notes §11). s.mu is held.
 func (s *session) pump() {
-	for s.quota > 0 && len(s.pending) > 0 {
+	if s.conn == nil {
+		return
+	}
+	for s.quota > 0 && len(s.resend) > 0 {
+		f := s.inflight[s.resend[0]]
+		s.resend = s.resend[1:]
+		if f != nil && !f.released { // else acknowledged meanwhile
+			s.resendFlight(f)
+		}
+	}
+	for s.quota > 0 && len(s.resend) == 0 && len(s.pending) > 0 {
 		d := s.pending[0]
 		s.pending[0] = delivery{}
 		s.pending = s.pending[1:]
@@ -208,6 +280,16 @@ func (s *session) pump() {
 		s.quota--
 		s.conn.enqueue(p) // if the connection is closing, it stays in flight for resume
 	}
+}
+
+// resendFlight resends f's PUBLISH with DUP [MQTT-3.3.1-1], taking send
+// quota. s.mu is held and s.conn is set.
+func (s *session) resendFlight(f *flight) {
+	p := *f.pub // a copy: a dead connection's writer may still hold the old one
+	p.Dup = true
+	f.pub = &p
+	s.quota--
+	s.conn.enqueue(&p)
 }
 
 // packet builds the PUBLISH for d, or returns nil when d must be discarded:
@@ -248,11 +330,15 @@ func (s *session) newID() uint16 {
 	}
 }
 
-// acked handles the client's PUBACK, PUBREC or PUBCOMP for an outbound
-// message. A finished message frees its packet id and send quota (§4.9).
-func (s *session) acked(p Packet) {
+// acked handles the client's PUBACK, PUBREC or PUBCOMP, read from c, for an
+// outbound message. A finished message frees its packet id and send quota
+// (§4.9).
+func (s *session) acked(c *brokerConn, p Packet) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.conn != c {
+		return // taken over: the session is the new connection's
+	}
 	var id uint16
 	var qos byte
 	switch p := p.(type) {
@@ -282,6 +368,249 @@ func (s *session) acked(p Packet) {
 	}
 	s.held -= f.size
 	delete(s.inflight, id)
-	s.quota++
+	s.quota = min(s.quota+1, s.maxQuota) // a resumed PUBREL's PUBCOMP had no quota taken (§4.9)
 	s.pump()
+}
+
+// attach registers c under its Client ID once its CONNECT is accepted, taking
+// over any connection already using that ID [MQTT-3.1.4-3], and queues ack as
+// the connection's first packet [MQTT-3.2.0-1]. Clean Start 0 resumes an
+// existing session (Session Present 1, [MQTT-3.1.2-5]); otherwise any old
+// session ends and a new one starts. It returns the CONNACK reason code to
+// refuse with, or Success.
+//
+// The old session's will (notes §2.3 step 4) is published if that session
+// ends now, or if its connection was live and the will has no delay; a will
+// still waiting for its delay is cancelled [MQTT-3.1.3-9]. It is published
+// after b.mu is released, as publishing may block on the dispatcher.
+func (b *Broker) attach(c *brokerConn, ack *Connack) ReasonCode {
+	b.mu.Lock()
+	old := b.conns[c.id]
+	switch {
+	case b.closed:
+		b.mu.Unlock()
+		return ServerUnavailable
+	case old == nil && len(b.conns) >= b.cfg.MaxClients:
+		b.mu.Unlock()
+		return QuotaExceeded
+	}
+	if old != nil {
+		old.shutdown(SessionTakenOver)
+	}
+	var will *Publish
+	var who ident
+	s := b.sessions[c.id]
+	if s != nil {
+		s.gen++
+		s.stopTimers()
+		ends := c.connect.CleanStart || s.expiry == 0 // expiry 0 here: old is live
+		if ends || old != nil && willDelay(s.will) == 0 {
+			will, who = s.will, s.who
+		}
+		s.will = nil
+		if ends {
+			b.endSession(s)
+			s = nil
+		}
+	}
+	ack.SessionPresent = s != nil
+	c.enqueue(ack) // before the session can reach c
+	if s == nil {
+		s = newSession(b, c)
+		b.sessions[c.id] = s
+	} else {
+		s.resume(c)
+	}
+	s.expiry = sessionExpiry(c.connect)
+	s.will = willOf(c.connect)
+	c.sess = s
+	b.conns[c.id] = c
+	delete(b.pending, c.nc)
+	b.mu.Unlock()
+	b.publishWill(who, will)
+	return Success
+}
+
+// resume attaches the session to c and resends what c's predecessor left
+// unacknowledged (notes §2.4): PUBREL for released QoS 2 messages, then the
+// in-flight PUBLISHes with DUP in their original order as c's send quota
+// allows, then pending messages [MQTT-4.4.0-1]. b.mu is held.
+func (s *session) resume(c *brokerConn) {
+	s.b.routeMu.Lock()
+	defer s.b.routeMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.conn, s.who, s.overflow = c, c.ident(), false
+	s.maxQuota = sendQuota(c)
+	s.quota = s.maxQuota
+	ids := make([]uint16, 0, len(s.inflight))
+	for id := range s.inflight {
+		ids = append(ids, id)
+	}
+	slices.SortFunc(ids, func(a, b uint16) int { return cmp.Compare(s.inflight[a].seq, s.inflight[b].seq) })
+	s.resend = nil
+	for _, id := range ids {
+		switch f := s.inflight[id]; {
+		case f.released:
+			c.enqueue(&Pubrel{PacketID: id}) // [MQTT-4.3.3-6]; not a PUBLISH, takes no quota
+		case s.quota > 0 && len(s.resend) == 0:
+			s.resendFlight(f)
+		default:
+			s.resend = append(s.resend, id) // when acks free quota, still before pending
+		}
+	}
+	s.pump()
+}
+
+// detach unregisters c unless another connection has taken its Client ID
+// over. A session with Session Expiry 0 ends now; any other stays, offline,
+// until it expires or a connection resumes it. The will is published now if
+// the session ends or it has no delay, otherwise by a timer after
+// min(Will Delay, Session Expiry) [MQTT-3.1.3-9].
+func (b *Broker) detach(c *brokerConn) {
+	b.mu.Lock()
+	if b.conns[c.id] != c {
+		b.mu.Unlock()
+		return
+	}
+	delete(b.conns, c.id)
+	s := c.sess
+	s.gen++
+	if s.expiry == 0 {
+		b.endSession(s)
+	} else {
+		b.routeMu.Lock()
+		s.mu.Lock()
+		s.conn = nil
+		s.mu.Unlock()
+		b.routeMu.Unlock()
+	}
+	var will *Publish
+	who := s.who
+	if !b.closed { // on shutdown, wills are not published and a kept session keeps its will
+		if s.expiry == 0 || willDelay(s.will) == 0 {
+			will, s.will = s.will, nil
+		}
+		if s.expiry != 0 {
+			b.schedule(s)
+		}
+	}
+	b.mu.Unlock()
+	b.publishWill(who, will)
+}
+
+// schedule starts the timers of an offline session: the will after its
+// delay, unless the session ends first, and the end of the session.
+// 0xFFFFFFFF never expires (§3.1.2.11.2). b.mu is held.
+func (b *Broker) schedule(s *session) {
+	gen := s.gen
+	after := func(seconds uint32, end bool) {
+		s.timers = append(s.timers, time.AfterFunc(time.Duration(seconds)*intervalUnit, func() { b.offlineTimer(s, gen, end) }))
+	}
+	if d := willDelay(s.will); s.will != nil && d < s.expiry {
+		after(d, false)
+	}
+	if s.expiry != math.MaxUint32 {
+		after(s.expiry, true)
+	}
+}
+
+// offlineTimer publishes the will of a session still offline since gen and,
+// with end, ends the session [MQTT-4.1.0-2].
+func (b *Broker) offlineTimer(s *session, gen uint64, end bool) {
+	b.mu.Lock()
+	if b.closed || s.gen != gen || b.sessions[s.id] != s {
+		b.mu.Unlock()
+		return
+	}
+	will, who := s.will, s.who
+	s.will = nil
+	if end {
+		b.endSession(s)
+	}
+	b.mu.Unlock()
+	b.publishWill(who, will)
+}
+
+func (s *session) stopTimers() {
+	for _, t := range s.timers {
+		t.Stop()
+	}
+	s.timers = nil
+}
+
+// endSession removes s from routing and from the broker: when its connection
+// closes with Session Expiry 0, when it expires, or when Clean Start or a
+// takeover replaces it (before the new session can subscribe). b.mu is held.
+func (b *Broker) endSession(s *session) {
+	s.stopTimers()
+	if b.sessions[s.id] == s {
+		delete(b.sessions, s.id)
+	}
+	b.routeMu.Lock()
+	defer b.routeMu.Unlock()
+	s.ended = true
+	for f := range s.filters {
+		b.removeSub(s, f)
+	}
+}
+
+// publishWill publishes will (nil: nothing) as an ordinary message from who:
+// through the write ACL, retained handling and routing (notes §3). No lock
+// may be held.
+func (b *Broker) publishWill(who ident, will *Publish) {
+	if will == nil {
+		return
+	}
+	if strings.HasPrefix(will.Topic, "$") || !b.allowed(who, will.Topic, true) {
+		b.log.Printf("mqtt: client %q: will on %q not authorized, discarded", who.id, will.Topic)
+		return
+	}
+	b.publishAll(b.ctx, newMessage(will, who.id)) // Will Delay is not forwarded; expiry counts from now
+}
+
+// disconnect applies a DISCONNECT from the client (§3.14.4): 0x00 discards
+// the will [MQTT-3.1.2-10] (0x04 and the rest keep it), and a Session Expiry
+// Interval replaces the session's, except that a CONNECT value of 0 cannot
+// become non-zero: that is a Protocol Error, so the will is published.
+func (c *brokerConn) disconnect(p *Disconnect) {
+	e := p.Properties.SessionExpiryInterval
+	if e != nil && *e != 0 && sessionExpiry(c.connect) == 0 {
+		c.fail(ProtocolErrorCode, errors.New("DISCONNECT sets Session Expiry Interval after 0 in CONNECT")) // §3.14.2.2.2
+		return
+	}
+	b := c.b
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.conns[c.id] != c {
+		return // taken over
+	}
+	if e != nil {
+		c.sess.expiry = *e
+	}
+	if p.ReasonCode == Success {
+		c.sess.will = nil
+	}
+}
+
+func sessionExpiry(cp *Connect) uint32 {
+	if e := cp.Properties.SessionExpiryInterval; e != nil {
+		return *e
+	}
+	return 0
+}
+
+// willOf returns the will of cp as a PUBLISH, or nil.
+func willOf(cp *Connect) *Publish {
+	if !cp.WillFlag {
+		return nil
+	}
+	return &Publish{Topic: cp.WillTopic, Payload: cp.WillPayload, QoS: cp.WillQoS, Retain: cp.WillRetain, Properties: cp.WillProperties}
+}
+
+func willDelay(will *Publish) uint32 {
+	if will != nil && will.Properties.WillDelayInterval != nil {
+		return *will.Properties.WillDelayInterval
+	}
+	return 0
 }
