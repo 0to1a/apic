@@ -68,9 +68,10 @@ const (
 
 var (
 	clientConnectTimeout = 10 * time.Second // TCP dial, TLS handshake and CONNACK of one attempt
-	// clientHoldUnmatched is how long after Dial an unmatched QoS > 0 message
-	// waits, unacked, for a matching Subscribe (notes §4.3): a persistent
-	// session delivers queued messages before the application subscribes.
+	// An unmatched QoS > 0 message waits, unacked, for the first Subscribe
+	// and then up to clientHoldUnmatched more for a matching one (notes §4.3):
+	// a persistent session delivers queued messages before the application
+	// subscribes, however late that is.
 	clientHoldUnmatched = 5 * time.Second
 )
 
@@ -84,7 +85,6 @@ type Client struct {
 	tls     *tls.Config
 	connect *Connect // CONNECT template; connects are sequential, so no lock
 	d       *dispatcher
-	start   time.Time
 	ctx     context.Context // cancelled by Close
 	cancel  context.CancelFunc
 	exited  chan struct{} // closed when the reconnect loop has returned
@@ -119,7 +119,7 @@ func newClient(cfg ClientConfig) (*Client, error) {
 	if err != nil {
 		return nil, fmt.Errorf("mqtt: URL %q: %w", cfg.URL, err)
 	}
-	c := &Client{log: cfg.Logger, tls: cfg.TLS, start: time.Now(), exited: make(chan struct{}), changed: make(chan struct{})}
+	c := &Client{log: cfg.Logger, tls: cfg.TLS, exited: make(chan struct{}), changed: make(chan struct{})}
 	port := u.Port()
 	switch u.Scheme {
 	case "tcp", "mqtt":
@@ -258,6 +258,9 @@ func (c *Client) Subscribe(ctx context.Context, filter string, qos byte, h Handl
 	c.mu.Lock()
 	prev := c.subs[filter]
 	c.subs[filter] = sub // registered first so messages arriving with the SUBACK find it
+	if c.firstSub.IsZero() {
+		c.firstSub = time.Now()
+	}
 	c.notify()
 	c.mu.Unlock()
 	err := c.subscribe(ctx, &Subscribe{Filters: []SubscribeFilter{{Filter: filter, MaximumQoS: qos}}})
@@ -330,8 +333,9 @@ func (c *Client) notify() {
 }
 
 // route is the dispatcher's Handler: it runs every matching subscription's
-// Handler. An unmatched QoS > 0 message shortly after Dial waits for its
-// Subscribe; later ones are acked and dropped.
+// Handler. An unmatched QoS > 0 message before, or shortly after, the first
+// Subscribe waits for its Subscribe; later ones are acked and dropped. One
+// still waiting when the client closes is marked so it is not acked.
 func (c *Client) route(ctx context.Context, m *Message) error {
 	var hs []Handler
 	match := func() bool {
@@ -347,9 +351,17 @@ func (c *Client) route(ctx context.Context, m *Message) error {
 	match()
 	c.mu.Unlock()
 	if len(hs) == 0 && m.QoS > 0 {
-		hold, cancel := context.WithDeadline(ctx, c.start.Add(clientHoldUnmatched))
-		c.await(hold, match)
-		cancel()
+		var first time.Time
+		err := c.await(ctx, func() bool { first = c.firstSub; return match() || !first.IsZero() })
+		if err == nil && len(hs) == 0 {
+			hold, cancel := context.WithDeadline(ctx, first.Add(clientHoldUnmatched))
+			err = c.await(hold, match)
+			cancel()
+		}
+		if errors.Is(err, ErrClientClosed) {
+			m.unacked = true // the broker keeps it for the session's next connection
+			return nil
+		}
 		if len(hs) == 0 {
 			c.log.Printf("mqtt: no subscription for topic %q: message dropped", m.Topic)
 		}

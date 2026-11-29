@@ -11,6 +11,8 @@ type Message struct {
 	Payload []byte
 	QoS     byte
 	Retain  bool
+
+	unacked bool // client: not handled before Close, so not acked
 }
 
 // Handler returns when the message is processed; QoS ≥1 acks are sent only after it returns.

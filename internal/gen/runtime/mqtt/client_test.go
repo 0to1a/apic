@@ -735,3 +735,50 @@ func TestClient_ReceiveMaximumExceeded(t *testing.T) {
 		t.Fatalf("DISCONNECT 0x%02X, want 0x93", byte(d.ReasonCode))
 	}
 }
+
+// clientShortHold shortens the unmatched-message window for one test. Call
+// it before dialing, like clientFastReconnect.
+func clientShortHold(t *testing.T, d time.Duration) {
+	hold := clientHoldUnmatched
+	clientHoldUnmatched = d
+	t.Cleanup(func() { clientHoldUnmatched = hold })
+}
+
+// Final review #5: a persistent session's queued messages wait for the first
+// Subscribe, however late it comes after Dial (RunMQTT started late).
+func TestClient_HeldUntilFirstSubscribe(t *testing.T) {
+	clientShortHold(t, 100*time.Millisecond)
+	f := newClientFake(t)
+	c, nc, _ := f.dial(t, ClientConfig{ClientID: "app", SessionExpiry: time.Hour}, &Connack{SessionPresent: true})
+	send(t, nc, &Publish{QoS: 1, PacketID: 7, Topic: "early", Payload: []byte("x")})
+	time.Sleep(3 * clientHoldUnmatched) // well past the window, counted from Dial
+	clientQuiet(t, nc)                  // still held, not acked
+	h, got := clientCollect()
+	f.subscribe(t, c, nc, "early", 1, h)
+	if m := clientNext(t, got); m.Topic != "early" {
+		t.Fatalf("got %+v", m)
+	}
+	if a := recvType[*Puback](t, nc); a.PacketID != 7 {
+		t.Fatalf("PUBACK %d", a.PacketID)
+	}
+	// After the first Subscribe plus the window, unmatched ones are acked and dropped.
+	time.Sleep(2 * clientHoldUnmatched)
+	send(t, nc, &Publish{QoS: 1, PacketID: 8, Topic: "late"})
+	if a := recvType[*Puback](t, nc); a.PacketID != 8 {
+		t.Fatalf("PUBACK %d", a.PacketID)
+	}
+}
+
+// A held message that Close ends unhandled is not acked: the broker keeps it
+// for the session's next connection.
+func TestClient_HeldNotAckedOnClose(t *testing.T) {
+	f := newClientFake(t)
+	c, nc, _ := f.dial(t, ClientConfig{ClientID: "app", SessionExpiry: time.Hour}, &Connack{SessionPresent: true})
+	send(t, nc, &Publish{QoS: 1, PacketID: 7, Topic: "early"})
+	send(t, nc, &Publish{QoS: 2, PacketID: 8, Topic: "early2"})
+	clientQuiet(t, nc) // both reached the dispatcher and wait there
+	go c.Close()
+	if p := recv(t, nc); p.Type() != TypeDisconnect {
+		t.Fatalf("got %#v, want DISCONNECT and no ack", p)
+	}
+}

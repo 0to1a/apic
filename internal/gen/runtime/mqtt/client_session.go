@@ -27,6 +27,7 @@ type clientSession struct {
 	sending  int                  // publishes sent on this connection without their final ack: the send quota (§4.9)
 	inbound  map[uint16]*clientIn // the server's QoS 2 identifiers, from PUBLISH to PUBREL
 	resub    bool                 // a resubscribe is due: the last one was skipped, lost or refused
+	firstSub time.Time            // when Subscribe was first called; zero before
 }
 
 type clientSub struct {
@@ -400,7 +401,11 @@ func (c *Client) received(cc *clientConn, p *Publish) bool {
 	var in *clientIn
 	switch p.QoS {
 	case 1:
-		done = func() { cc.enqueue(&Puback{PacketID: id}, nil) } // lost with cc: the server resends
+		done = func() { // lost with cc: the server resends
+			if !m.unacked {
+				cc.enqueue(&Puback{PacketID: id}, nil)
+			}
+		}
 	case 2:
 		c.mu.Lock()
 		in = c.inbound[id]
@@ -422,8 +427,8 @@ func (c *Client) received(cc *clientConn, p *Publish) bool {
 		done = func() {
 			c.mu.Lock()
 			defer c.mu.Unlock()
-			if c.inbound[id] != in {
-				return // the session was discarded meanwhile
+			if c.inbound[id] != in || m.unacked {
+				return // the session was discarded meanwhile, or the client closed first
 			}
 			in.acked = true
 			if c.conn != nil {
