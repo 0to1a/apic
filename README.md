@@ -302,7 +302,8 @@ err := m.PublishDevicesByIDCommand(ctx, &gen.DevicesByIDCommandMessage{ID: "42",
 
 It fills the topic from the message (an empty parameter or one containing `/`,
 `+` or `#` fails with `InvalidArgument`) and returns at QoS 0 once the packet is
-written, at QoS ≥1 once the broker has acknowledged it. While an external
+written, and at QoS ≥1 once the external broker has acknowledged it (embedded
+mode: once the broker has routed it). While an external
 connection is down it waits for the reconnect until `ctx` ends; nothing is
 queued silently.
 
@@ -356,7 +357,8 @@ Delivery:
   that returns an error, is logged and the message is dropped. It is still
   acknowledged, so one bad message never blocks its topic.
 - At QoS ≥1 the ack is sent after the handler returns: at-least-once to your
-  `Service`. A message can arrive twice, so make handlers idempotent.
+  `Service`. A message can arrive twice (also at QoS 2, after an embedded
+  broker crash, see `DataDir` below), so make handlers idempotent.
 - Messages on one concrete topic (`devices/42/telemetry`) are handled in order;
   different topics run in parallel on a fixed worker pool.
 - **Every replica receives every message**, like crons. `RunMQTT` does not use
@@ -387,7 +389,10 @@ Embedded security defaults:
 With `DataDir`, sessions, subscriptions, in-flight QoS ≥1 messages and retained
 messages are saved as JSON snapshots (atomic write + rename), at most once per
 second. A crash can lose the last second of changes; a graceful `Close` saves
-everything.
+everything. An inbound QoS 2 message is recorded as received only after its
+in-process handlers return, so after a crash (not a graceful `Close`) a copy
+resent by its publisher can reach the app's handler again: delivery to your
+`Service` is at-least-once across crashes, even at QoS 2.
 
 `gen/mqtt/` belongs to apic: it is about 5,000 lines of generated, stdlib-only
 Go, and `apic generate` deletes its generated files (and the directory, if
