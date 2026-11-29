@@ -1,4 +1,4 @@
-package mqtt_test
+package interop
 
 // Black-box interop tests (design spec §8): our broker and client, used only
 // through their exported API, against the reference implementations
