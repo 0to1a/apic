@@ -77,6 +77,8 @@ type Broker struct {
 
 	received, sent atomic.Int64 // application messages, for $SYS
 
+	dirty, retainedDirty atomic.Bool // DataDir buckets changed since the last save (store.go)
+
 	// Routing state. Lock order: b.mu, then routeMu, then session.mu, then
 	// brokerConn.mu. Nothing under routeMu or session.mu blocks on a client
 	// or calls user code (Auth, ACL, Logger).
@@ -139,7 +141,12 @@ func NewBroker(cfg BrokerConfig) (*Broker, error) {
 	for range runtime.GOMAXPROCS(0) {
 		b.workers = append(b.workers, &localWorker{wake: make(chan struct{}, 1)})
 	}
-	b.local = &session{b: b, filters: map[string]struct{}{}} // ID "": never a network Client ID (an empty one is assigned)
+	b.local = &session{b: b, filters: map[string]subscription{}} // ID "": never a network Client ID (an empty one is assigned)
+	if cfg.DataDir != "" {
+		if err := b.load(); err != nil {
+			return nil, err
+		}
+	}
 	return b, nil
 }
 
@@ -184,6 +191,13 @@ func (b *Broker) Start() error {
 	}
 	b.wg.Add(1)
 	go b.sysLoop()
+	for _, s := range b.sessions { // restored from DataDir, all offline
+		b.schedule(s)
+	}
+	if b.cfg.DataDir != "" {
+		b.wg.Add(1)
+		go b.storeLoop()
+	}
 	return nil
 }
 
@@ -202,7 +216,7 @@ func (b *Broker) Addr() net.Addr {
 // in-process handlers have finished, also when called again or concurrently.
 // Each connection gets at most writeTimeout to flush its DISCONNECT. Wills are
 // not published on shutdown (§3.1.2.5 allows deferring them); sessions keep
-// theirs.
+// theirs. With DataDir, everything is then saved; the error is the save's.
 func (b *Broker) Close() error {
 	b.mu.Lock()
 	if b.closed {
@@ -228,8 +242,12 @@ func (b *Broker) Close() error {
 	b.wg.Wait()
 	close(b.localStop)
 	b.localWG.Wait()
+	var err error
+	if b.cfg.DataDir != "" {
+		err = b.save(true)
+	}
 	close(b.down)
-	return nil
+	return err
 }
 
 func (b *Broker) accept(ln net.Listener) {

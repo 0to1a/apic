@@ -30,6 +30,7 @@ func (c *brokerConn) route(p Packet) bool {
 		_, ok := s.inbound[p.PacketID]
 		if s.conn == c { // a taken-over connection leaves the session alone
 			delete(s.inbound, p.PacketID) // the id is free again [MQTT-4.3.3-12]
+			c.b.touch()
 		}
 		s.mu.Unlock()
 		code := Success
@@ -107,6 +108,7 @@ func (c *brokerConn) publish(p *Publish) bool {
 			s.mu.Lock()
 			if s.conn == c {
 				s.inbound[p.PacketID] = struct{}{} // recorded before routing finishes and PUBREC leaves (notes §5.4)
+				c.b.touch()
 			}
 			s.mu.Unlock()
 		}
@@ -151,6 +153,9 @@ func (b *Broker) publish(m *message, ack *ackTicket) (n int) {
 	var local []localTarget
 	b.routeMu.Lock()
 	if m.retain {
+		if !strings.HasPrefix(m.topic, "$") { // $SYS is not stored
+			b.touchRetained()
+		}
 		if len(m.payload) == 0 {
 			delete(b.retained, m.topic) // [MQTT-3.3.1-6/7]
 		} else {
@@ -302,10 +307,12 @@ func (c *brokerConn) unsubscribe(p *Unsubscribe) {
 // addSub stores sub under filter and reports whether it replaced one.
 // b.routeMu is held.
 func (b *Broker) addSub(filter string, sub subscription) (existed bool) {
-	if existed = b.subs.add(filter, sub.s.id, sub); existed {
+	b.touch()
+	existed = b.subs.add(filter, sub.s.id, sub)
+	sub.s.filters[filter] = sub // the options, for DataDir
+	if existed {
 		return true
 	}
-	sub.s.filters[filter] = struct{}{}
 	if _, _, shared := splitShare(filter); shared {
 		sg := b.shares[filter]
 		if sg == nil {
@@ -324,6 +331,7 @@ func (b *Broker) removeSub(s *session, filter string) bool {
 		return false
 	}
 	delete(s.filters, filter)
+	b.touch()
 	if sg := b.shares[filter]; sg != nil {
 		if sg.members--; sg.members == 0 {
 			delete(b.shares, filter)

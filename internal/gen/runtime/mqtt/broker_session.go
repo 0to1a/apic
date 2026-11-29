@@ -86,14 +86,15 @@ type session struct {
 	conn *brokerConn
 
 	// Guarded by b.mu.
-	expiry uint32        // Session Expiry Interval, seconds (§3.1.2.11.2)
-	will   *Publish      // Will Message not yet published or discarded (§3.1.2.5)
-	gen    uint64        // bumped on attach and detach; older timers do nothing
-	timers []*time.Timer // will delay and expiry while offline
+	expiry  uint32        // Session Expiry Interval, seconds (§3.1.2.11.2)
+	will    *Publish      // Will Message not yet published or discarded (§3.1.2.5)
+	offline time.Time     // when the last connection ended; the timers count from here
+	gen     uint64        // bumped on attach and detach; older timers do nothing
+	timers  []*time.Timer // will delay and expiry while offline
 
 	// Guarded by b.routeMu.
-	filters map[string]struct{} // this session's subscriptions in b.subs
-	ended   bool                // removed from routing; takes no new subscriptions
+	filters map[string]subscription // this session's subscriptions in b.subs
+	ended   bool                    // removed from routing; takes no new subscriptions
 
 	mu       sync.Mutex
 	who      ident              // ACL identity of the last connection
@@ -115,7 +116,7 @@ type session struct {
 func newSession(b *Broker, c *brokerConn) *session {
 	s := &session{
 		b: b, id: c.id, conn: c, who: c.ident(),
-		filters:  map[string]struct{}{},
+		filters:  map[string]subscription{},
 		inflight: map[uint16]*flight{},
 		inbound:  map[uint16]struct{}{},
 	}
@@ -217,6 +218,7 @@ func (s *session) deliverLocked(d delivery) (ok bool, note string) {
 		}
 		return true, ""
 	}
+	s.b.touch()
 	over := func() bool {
 		return len(s.pending) >= s.b.cfg.MaxQueued*heldPerQueued || s.held+d.size() > heldPerMaxPacket*int(s.b.cfg.MaxPacketSize)
 	}
@@ -354,6 +356,7 @@ func (s *session) acked(c *brokerConn, p Packet) {
 	if s.conn != c {
 		return // taken over: the session is the new connection's
 	}
+	s.b.touch()
 	var id uint16
 	var qos byte
 	switch p := p.(type) {
@@ -441,6 +444,7 @@ func (b *Broker) attach(c *brokerConn, ack *Connack) ReasonCode {
 	c.sess = s
 	b.conns[c.id] = c
 	delete(b.pending, c.nc)
+	b.touch()
 	b.mu.Unlock()
 	b.publishWill(who, will)
 	return Success
@@ -489,8 +493,10 @@ func (b *Broker) detach(c *brokerConn) {
 		return
 	}
 	delete(b.conns, c.id)
+	b.touch()
 	s := c.sess
 	s.gen++
+	s.offline = time.Now()
 	if s.expiry == 0 {
 		b.endSession(s)
 	} else {
@@ -520,7 +526,8 @@ func (b *Broker) detach(c *brokerConn) {
 func (b *Broker) schedule(s *session) {
 	gen := s.gen
 	after := func(seconds uint32, end bool) {
-		s.timers = append(s.timers, time.AfterFunc(time.Duration(seconds)*intervalUnit, func() { b.offlineTimer(s, gen, end) }))
+		at := s.offline.Add(time.Duration(seconds) * intervalUnit) // restored sessions: may have passed
+		s.timers = append(s.timers, time.AfterFunc(time.Until(at), func() { b.offlineTimer(s, gen, end) }))
 	}
 	if d := willDelay(s.will); s.will != nil && d < s.expiry {
 		after(d, false)
@@ -541,6 +548,7 @@ func (b *Broker) offlineTimer(s *session, gen uint64, end bool) {
 	}
 	b.wg.Add(1) // under b.mu while not closed: before Close can Wait
 	defer b.wg.Done()
+	b.touch()
 	will, who := s.will, s.who
 	s.will = nil
 	if end {
@@ -603,6 +611,7 @@ func (c *brokerConn) disconnect(p *Disconnect) {
 	if b.conns[c.id] != c {
 		return // taken over
 	}
+	b.touch()
 	if e != nil {
 		c.sess.expiry = *e
 	}
