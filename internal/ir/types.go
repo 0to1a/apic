@@ -29,6 +29,7 @@ const (
 	SourceHeader Source = "header"
 	SourceBody   Source = "json"
 	SourceCtx    Source = "ctx"
+	SourceTopic  Source = "topic"
 )
 
 // FieldIR is one field of a generated struct.
@@ -76,11 +77,24 @@ type CronIR struct {
 	OnStart    bool
 }
 
+// MQTTTopicIR is one resolved mqtt subscribe/publish entry.
+type MQTTTopicIR struct {
+	Topic      string   // contract topic, e.g. "devices/{id}/telemetry"
+	Filter     string   // broker filter, each {param} level replaced by "+"
+	MethodName string   // Service method (subscribe) or MQTT client method (publish, "Publish"+base)
+	Message    StructIR // base+"Message": topic params (SourceTopic) then payload fields
+	Params     []string // topic param names, in order
+	QoS        byte
+	Retain     bool
+}
+
 // ContractIR is the fully resolved contract, ready for codegen.
 type ContractIR struct {
-	ServiceName string
-	Middlewares []MiddlewareIR
-	Types       []StructIR // named types plus auto-named inline request/response types
-	Routes      []RouteIR
-	Crons       []CronIR
+	ServiceName   string
+	Middlewares   []MiddlewareIR
+	Types         []StructIR // named types plus auto-named inline request/response types
+	Routes        []RouteIR
+	Crons         []CronIR
+	MQTTSubscribe []MQTTTopicIR
+	MQTTPublish   []MQTTTopicIR
 }

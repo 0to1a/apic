@@ -201,5 +201,75 @@ func Validate(c *contract.Contract) []error {
 		}
 	}
 
+	// MQTT entries come after crons, so routes and crons keep first claim on a
+	// method name.
+	messageNames := map[string]string{} // struct name -> where
+	for _, t := range c.Types {
+		messageNames[t.Name] = "type " + t.Name
+	}
+	for _, dir := range []struct {
+		name   string
+		in     []contract.MQTTTopic
+		prefix string
+	}{{"subscribe", c.MQTT.Subscribe, ""}, {"publish", c.MQTT.Publish, "Publish"}} {
+		seenTopics := map[string]bool{}
+		for _, t := range dir.in {
+			where := fmt.Sprintf("mqtt %s %q", dir.name, t.Topic)
+			bad := func(msg, suggestion string) {
+				errs = append(errs, &ValidationError{Line: t.Loc.Line, Message: where + ": " + msg, Suggestion: suggestion})
+			}
+			if t.Topic == "" {
+				bad("topic must not be empty", "")
+				continue
+			}
+			if seenTopics[t.Topic] {
+				bad("duplicate topic", "each topic may appear once per direction")
+			}
+			seenTopics[t.Topic] = true
+
+			seenParams := map[string]bool{}
+			for _, level := range strings.Split(t.Topic, "/") {
+				switch {
+				case strings.ContainsAny(level, "+#"):
+					bad(fmt.Sprintf("wildcard %q is not supported in a contract topic", level), "use a {param} level instead of + (# is not supported)")
+				case strings.ContainsAny(level, "{}"):
+					if pathParamRE.FindString(level) != level {
+						bad(fmt.Sprintf("{param} must be a whole topic level, got %q", level), "write the level as just {name}")
+					} else if seenParams[level] {
+						bad(fmt.Sprintf("parameter %s appears more than once", level), "give each parameter a unique name")
+					}
+					seenParams[level] = true
+				}
+			}
+
+			if t.QoS < 0 || t.QoS > 2 {
+				bad(fmt.Sprintf("qos %d must be 0, 1 or 2", t.QoS), "")
+			}
+			if dir.name == "subscribe" && t.Retain {
+				bad("retain is only valid on publish", "remove retain")
+			}
+			switch {
+			case t.Payload.Empty:
+				bad(`"payload" is required`, "use payload: TypeName or a fields block")
+			case t.Payload.Ref != "":
+				checkTypeRef(where, t.Payload.Loc.Line, t.Payload.Ref)
+			default:
+				checkFields(where, "payload", t.Payload.Fields, nil)
+			}
+
+			base := mqttBaseName(t)
+			if first, dup := seenMethodNames[dir.prefix+base]; dup {
+				bad(fmt.Sprintf("method name %q already used by %s", dir.prefix+base, first), "add name: <Something> to disambiguate")
+			} else {
+				seenMethodNames[dir.prefix+base] = where
+			}
+			if first, dup := messageNames[base+"Message"]; dup {
+				bad(fmt.Sprintf("struct name %q already used by %s", base+"Message", first), "add name: <Something> to disambiguate")
+			} else {
+				messageNames[base+"Message"] = where
+			}
+		}
+	}
+
 	return errs
 }
