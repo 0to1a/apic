@@ -22,6 +22,8 @@ func StructTag(f FieldIR) string {
 		return `query:"` + f.SourceName + `" json:"-"`
 	case SourceHeader:
 		return `header:"` + f.SourceName + `" json:"-"`
+	case SourceTopic:
+		return `topic:"` + f.SourceName + `" json:"-"`
 	case SourceCtx:
 		return `json:"-"`
 	default: // SourceBody, or "" for a plain domain-type field

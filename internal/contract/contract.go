@@ -58,6 +58,22 @@ type Cron struct {
 	Loc     Loc
 }
 
+// MQTTTopic is one entry under `mqtt: subscribe:` or `mqtt: publish:`. QoS is
+// kept as parsed; range-checking it is ir.Validate's job.
+type MQTTTopic struct {
+	Topic   string // e.g. "devices/{id}/telemetry"
+	Payload Resp   // fields block or bare type name; Empty when `payload` is missing
+	QoS     int
+	Retain  bool   // publish only; ir.Validate rejects it on subscribe
+	Name    string // `name:` override for the base name; "" means derive it
+	Loc     Loc
+}
+
+// MQTT is the optional top-level `mqtt:` block.
+type MQTT struct {
+	Subscribe, Publish []MQTTTopic
+}
+
 type Group struct {
 	Prefix    string
 	Use       []string
@@ -87,6 +103,7 @@ type Contract struct {
 	Middlewares []Middleware
 	Types       []TypeDef
 	Crons       []Cron
+	MQTT        MQTT
 	Groups      []Group
 }
 
@@ -125,6 +142,8 @@ func Parse(data []byte) (*Contract, error) {
 			c.Types, err = parseTypeDefs(val)
 		case "crons":
 			c.Crons, err = parseCrons(val)
+		case "mqtt":
+			c.MQTT, err = parseMQTT(val)
 		case "groups":
 			c.Groups, err = parseGroups(val)
 		default:
@@ -371,6 +390,81 @@ func parseCrons(seq *yaml.Node) ([]Cron, error) {
 		crons = append(crons, cr)
 	}
 	return crons, nil
+}
+
+func parseMQTT(node *yaml.Node) (MQTT, error) {
+	var m MQTT
+	if isNull(node) {
+		return m, nil
+	}
+	if node.Kind != yaml.MappingNode {
+		return m, fmt.Errorf("line %d: mqtt must be a mapping", node.Line)
+	}
+	for i := 0; i < len(node.Content); i += 2 {
+		k, v := node.Content[i], node.Content[i+1]
+		var err error
+		switch k.Value {
+		case "subscribe":
+			m.Subscribe, err = parseMQTTTopics(k.Value, v)
+		case "publish":
+			m.Publish, err = parseMQTTTopics(k.Value, v)
+		default:
+			err = fmt.Errorf("line %d: unknown mqtt key %q", k.Line, k.Value)
+		}
+		if err != nil {
+			return m, err
+		}
+	}
+	return m, nil
+}
+
+// parseMQTTTopics reads one direction: a list of single-entry mappings, key =
+// topic, like routes and crons.
+func parseMQTTTopics(dir string, seq *yaml.Node) ([]MQTTTopic, error) {
+	if isNull(seq) {
+		return nil, nil
+	}
+	if seq.Kind != yaml.SequenceNode {
+		return nil, fmt.Errorf("line %d: %s must be a list", seq.Line, dir)
+	}
+	var out []MQTTTopic
+	for _, item := range seq.Content {
+		if item.Kind != yaml.MappingNode || len(item.Content) != 2 {
+			return nil, fmt.Errorf("line %d: mqtt topic must be written \"topic/name:\" followed by its keys (note the trailing colon)", item.Line)
+		}
+		keyNode, valNode := item.Content[0], item.Content[1]
+		t := MQTTTopic{Topic: keyNode.Value, Payload: Resp{Empty: true}, Loc: Loc{keyNode.Line, keyNode.Column}}
+		if !isNull(valNode) {
+			if valNode.Kind != yaml.MappingNode {
+				return nil, fmt.Errorf("line %d: mqtt topic body must be a mapping", valNode.Line)
+			}
+			for i := 0; i < len(valNode.Content); i += 2 {
+				k, v := valNode.Content[i], valNode.Content[i+1]
+				var err error
+				switch k.Value {
+				case "payload":
+					t.Payload, err = parseResp(v)
+				case "qos":
+					if t.QoS, err = strconv.Atoi(v.Value); err != nil {
+						err = fmt.Errorf("line %d: qos must be an integer", v.Line)
+					}
+				case "retain":
+					if t.Retain, err = strconv.ParseBool(v.Value); err != nil {
+						err = fmt.Errorf("line %d: retain must be true or false", v.Line)
+					}
+				case "name":
+					t.Name = v.Value
+				default:
+					err = fmt.Errorf("line %d: unknown mqtt topic key %q", k.Line, k.Value)
+				}
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+		out = append(out, t)
+	}
+	return out, nil
 }
 
 func parseTypeDefs(node *yaml.Node) ([]TypeDef, error) {

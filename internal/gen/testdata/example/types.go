@@ -19,6 +19,11 @@ type Post struct {
 	Title  string  `json:"title"`
 }
 
+type Telemetry struct {
+	Temp    float64 `json:"temp"`
+	Battery *int64  `json:"battery"`
+}
+
 type GetHealthRequest struct {
 }
 
@@ -70,4 +75,16 @@ type GetPostsByIDCommentsRequest struct {
 
 type GetPostsByIDCommentsResponse struct {
 	Items []Post `json:"items"`
+}
+
+type DevicesByIDTelemetryMessage struct {
+	ID      string  `topic:"id" json:"-"`
+	Temp    float64 `json:"temp"`
+	Battery *int64  `json:"battery"`
+}
+
+type DevicesByIDCommandMessage struct {
+	ID   string   `topic:"id" json:"-"`
+	Cmd  string   `json:"cmd"`
+	Args []string `json:"args"`
 }

@@ -86,6 +86,26 @@ func cronMethodName(c contract.Cron) string {
 	return toPascalCase(c.Name)
 }
 
+// mqttBaseName is the `name:` override, else the topic named like a route
+// path without the HTTP-method prefix ("devices/{id}/command" -> "DevicesByIDCommand").
+func mqttBaseName(t contract.MQTTTopic) string {
+	if t.Name != "" {
+		return t.Name
+	}
+	return defaultMethodName("", t.Topic)
+}
+
+// mqttFilter replaces every {param} level of a topic with the "+" wildcard.
+func mqttFilter(topic string) string {
+	levels := strings.Split(topic, "/")
+	for i, l := range levels {
+		if strings.HasPrefix(l, "{") {
+			levels[i] = "+"
+		}
+	}
+	return strings.Join(levels, "/")
+}
+
 func baseGoType(name string) GoType {
 	switch name {
 	case "str":

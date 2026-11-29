@@ -270,5 +270,52 @@ func Resolve(c *contract.Contract) (*ContractIR, error) {
 			OnStart:    cr.OnStart,
 		})
 	}
+	for _, dir := range []struct {
+		in     []contract.MQTTTopic
+		prefix string
+		out    *[]MQTTTopicIR
+	}{{c.MQTT.Subscribe, "", &out.MQTTSubscribe}, {c.MQTT.Publish, "Publish", &out.MQTTPublish}} {
+		for _, t := range dir.in {
+			m, err := resolveMQTTTopic(t, dir.prefix, typesByName)
+			if err != nil {
+				return nil, err
+			}
+			out.MQTTTypes = append(out.MQTTTypes, m.Message)
+			*dir.out = append(*dir.out, m)
+		}
+	}
 	return out, nil
+}
+
+// resolveMQTTTopic builds the message struct like a route request: topic
+// params first, then the payload (a bare type name behaves like `extends:`).
+func resolveMQTTTopic(t contract.MQTTTopic, prefix string, types map[string]contract.TypeDef) (MQTTTopicIR, error) {
+	base := mqttBaseName(t)
+	params := pathParams(t.Topic)
+	var fields []FieldIR
+	for _, p := range params {
+		fields = append(fields, FieldIR{GoName: toPascalCase(p), Type: GoType{Kind: "string"}, Source: SourceTopic, SourceName: p})
+	}
+	payload := t.Payload.Fields
+	if t.Payload.Ref != "" {
+		payload = contract.Fields{{Extends: t.Payload.Ref, Loc: t.Payload.Loc}}
+	}
+	resolved, err := resolveFields(payload, types, SourceBody, map[string]bool{})
+	if err != nil {
+		return MQTTTopicIR{}, err
+	}
+	fields = append(fields, resolved...)
+	msg := base + "Message"
+	if err := checkFieldNameCollisions(msg, fields); err != nil {
+		return MQTTTopicIR{}, fmt.Errorf("line %d: %w", t.Loc.Line, err)
+	}
+	return MQTTTopicIR{
+		Topic:      t.Topic,
+		Filter:     mqttFilter(t.Topic),
+		MethodName: prefix + base,
+		Message:    StructIR{Name: msg, Fields: fields},
+		Params:     params,
+		QoS:        byte(t.QoS),
+		Retain:     t.Retain,
+	}, nil
 }

@@ -18,6 +18,9 @@ types:
     extends: Page
     id: str!
     title: str!
+  Telemetry:
+    temp: num!
+    battery: int
 
 crons:
   - cleanup-sessions:
@@ -26,6 +29,18 @@ crons:
   - sync-inventory:
       every: 30s
       name: SyncStock
+
+mqtt:
+  subscribe:
+    - devices/{id}/telemetry:
+        payload: Telemetry
+        qos: 1
+  publish:
+    - devices/{id}/command:
+        payload:
+          cmd: str!
+          args: "[]str"
+        qos: 1
 
 groups:
   - prefix: /
