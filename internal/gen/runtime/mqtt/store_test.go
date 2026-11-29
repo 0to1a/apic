@@ -19,11 +19,13 @@ func sessionOf(b *Broker, id string) *session {
 }
 
 func TestStore_RestartKeepsRetainedAndSessions(t *testing.T) {
+	shortStoreDelay(t, time.Millisecond) // snapshots run during the traffic too
 	dir := t.TempDir()
 	b := startBroker(t, BrokerConfig{DataDir: dir})
 	p := joinAs(t, b, "p", Properties{})
 	pub(t, p, &Publish{Topic: "r/kept", QoS: 1, Retain: true, Payload: []byte("retained"), Properties: Properties{ContentType: "text/plain"}})
 	s, _ := joinSession(t, b, "s", true, 3600)
+	sub(t, s, Properties{}, SubscribeFilter{Filter: "q/#"}) // replaced: the new options are stored
 	sub(t, s, Properties{SubscriptionIdentifier: []uint32{7}}, SubscribeFilter{Filter: "q/#", MaximumQoS: 2, NoLocal: true})
 	pub(t, p, &Publish{Topic: "q/1", QoS: 1, Payload: []byte("inflight")})
 	inflight := recvType[*Publish](t, s) // never acked: in flight at shutdown
@@ -77,6 +79,7 @@ func TestStore_RestartKeepsRetainedAndSessions(t *testing.T) {
 // TestStore_QoS2MidFlight is Review Focus 4: a restart in the middle of QoS 2
 // flows, in both directions, completes them without delivering twice.
 func TestStore_QoS2MidFlight(t *testing.T) {
+	shortStoreDelay(t, time.Millisecond)
 	ctx := context.Background()
 	dir := t.TempDir()
 	b := startBroker(t, BrokerConfig{DataDir: dir})
@@ -167,11 +170,13 @@ func TestStore_AtomicWrite(t *testing.T) {
 		t.Fatalf("DataDir holds %v, want %v", names, want)
 	}
 
-	if err := os.WriteFile(retained, []byte("{not json"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := NewBroker(BrokerConfig{Listen: "127.0.0.1:0", DataDir: dir}); err == nil || !strings.Contains(err.Error(), retained) {
-		t.Fatalf("NewBroker with a corrupt bucket: %v, want an error naming %s", err, retained)
+	for _, bad := range []string{"{not json", `{"Version":2}`} {
+		if err := os.WriteFile(retained, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewBroker(BrokerConfig{Listen: "127.0.0.1:0", DataDir: dir}); err == nil || !strings.Contains(err.Error(), retained) {
+			t.Fatalf("NewBroker with bucket %s: %v, want an error naming %s", bad, err, retained)
+		}
 	}
 }
 
