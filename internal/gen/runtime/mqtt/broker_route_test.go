@@ -662,6 +662,8 @@ func TestRoute_SharedSubSkipsRefusingMember(t *testing.T) {
 }
 
 func TestRoute_ACLRunsUnlocked(t *testing.T) {
+	sysInterval = time.Hour // $SYS routing would hold routeMu concurrently
+	t.Cleanup(func() { sysInterval = 10 * time.Second })
 	var b *Broker
 	var calls, locked atomic.Int32
 	b = startBroker(t, BrokerConfig{ACL: func(clientID, username, topic string, write bool) bool {
@@ -684,14 +686,27 @@ func TestRoute_ACLRunsUnlocked(t *testing.T) {
 		}
 		return true
 	}})
+	waitFor(t, "the first $SYS round", func() bool {
+		b.routeMu.Lock()
+		defer b.routeMu.Unlock()
+		return b.retained["$SYS/broker/messages/sent"] != nil // the last of the round
+	})
 	p := joinAs(t, b, "p", Properties{})
 	pub(t, p, &Publish{Topic: "l/r", QoS: 1, Retain: true, Payload: []byte("r")})
 	s := joinAs(t, b, "s", Properties{})
 	sub(t, s, Properties{}, SubscribeFilter{Filter: "l/#", MaximumQoS: 1}, SubscribeFilter{Filter: "$share/g/l/#"})
 	expectPub(t, s, "l/r", "r") // retained, read check
+	// The TryLocks can't tell whose lock is held: let s's read loop finish
+	// handling that PUBACK (session.mu) before p's publish runs ACL calls.
+	send(t, s, &Pingreq{})
+	recvType[*Pingresp](t, s)
+	// Its ACL calls are done once acked; then read the copy and the shared copy.
 	pub(t, p, &Publish{Topic: "l/x", QoS: 1, Payload: []byte("x")})
-	expectPub(t, s, "l/x", "x")
-	expectPub(t, s, "l/x", "x") // shared copy
+	for range 2 {
+		if x := recvPub(t, s); x.Topic != "l/x" {
+			t.Fatalf("got %q, want l/x", x.Topic)
+		}
+	}
 	if calls.Load() == 0 || locked.Load() != 0 {
 		t.Fatalf("%d of %d ACL calls ran under routeMu or session.mu", locked.Load(), calls.Load())
 	}

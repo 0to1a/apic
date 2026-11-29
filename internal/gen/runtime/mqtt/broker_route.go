@@ -73,8 +73,11 @@ func (c *brokerConn) publish(p *Publish) bool {
 	dup = dup && p.QoS == 2
 	full := len(s.inbound)
 	s.mu.Unlock()
-	full += c.waitingPubacks()
-	if p.QoS > 0 && !dup && full >= brokerReceiveMax {
+	queued, again := c.queuedAcks(p.PacketID)
+	if dup && again {
+		return true // its PUBREC is still queued and answers this one too: DUPs can't grow the ack FIFO
+	}
+	if p.QoS > 0 && !dup && full+queued >= brokerReceiveMax {
 		c.fail(ReceiveMaximumExceeded, errors.New("more unacknowledged QoS > 0 PUBLISHes than our Receive Maximum"))
 		return false
 	}

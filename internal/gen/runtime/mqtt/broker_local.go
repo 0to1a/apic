@@ -161,8 +161,8 @@ func (b *Broker) runLocal(j localJob) {
 			b.log.Printf("mqtt: handler for topic %q: %v", m.Topic, err)
 		}
 	}
-	if b.localBytes.Add(-j.size) <= localMaxBytes {
-		b.localOver.Store(false) // the next drop starts a new episode
+	if b.localBytes.Add(-j.size) <= localMaxBytes/2 {
+		b.localOver.Store(false) // well below the limit again: the next drop starts a new episode
 	}
 	j.ack.release()
 }
@@ -221,16 +221,24 @@ func (c *brokerConn) flushAcksLocked() {
 	}
 }
 
-// waitingPubacks counts QoS 1 acks queued and not yet sent, which count
-// against our Receive Maximum like unreleased QoS 2 ids (§4.9).
-func (c *brokerConn) waitingPubacks() int {
+// queuedAcks counts the acks queued and not yet sent that hold the client's
+// send quota (§4.9) without being in s.inbound: PUBACKs and refused PUBRECs
+// (an accepted PUBREC's id is already counted in s.inbound). It also reports
+// whether an ack for id is queued.
+func (c *brokerConn) queuedAcks(id uint16) (n int, queued bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	n := 0
 	for _, t := range c.acks {
-		if _, ok := t.p.(*Puback); ok {
+		switch p := t.p.(type) {
+		case *Puback:
 			n++
+			queued = queued || p.PacketID == id
+		case *Pubrec:
+			if p.ReasonCode >= 0x80 {
+				n++
+			}
+			queued = queued || p.PacketID == id
 		}
 	}
-	return n
+	return n, queued
 }

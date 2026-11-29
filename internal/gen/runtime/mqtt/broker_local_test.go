@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -339,5 +340,94 @@ func TestSys_Topics(t *testing.T) {
 	sub(t, p, Properties{}, SubscribeFilter{Filter: "$SYS/broker/clients/connected"})
 	if r := recvType[*Publish](t, p); !r.Retain {
 		t.Fatalf("%+v not retained", r)
+	}
+}
+
+// TestLocal_HeldAcksBounded: while an ack waits on a slow handler, refused
+// QoS 2 PUBLISHes still count against our Receive Maximum (§4.9) and
+// repeated DUPs of one id queue at most one ack, so the ack FIFO stays bounded.
+func TestLocal_HeldAcksBounded(t *testing.T) {
+	b := startBroker(t, BrokerConfig{})
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) }) // before the broker closes: Close waits for handlers
+	b.Subscribe(context.Background(), "slow", 1, func(context.Context, *Message) error { <-release; return nil })
+
+	// Repeated DUPs of one accepted QoS 2 id.
+	p := joinAs(t, b, "dups", Properties{})
+	send(t, p, &Publish{Topic: "slow", QoS: 1, PacketID: 1}) // holds the head of the FIFO
+	for range 500 {
+		send(t, p, &Publish{Topic: "t", QoS: 2, PacketID: 5, Dup: true})
+	}
+	send(t, p, &Pingreq{})
+	recvType[*Pingresp](t, p) // every PUBLISH above has been handled
+	b.mu.Lock()
+	c := b.conns["dups"]
+	b.mu.Unlock()
+	if n, _ := c.queuedAcks(0); n > 1 {
+		t.Fatalf("%d quota-holding acks queued", n)
+	}
+	c.mu.Lock()
+	n := len(c.acks)
+	c.mu.Unlock()
+	if n > 2 {
+		t.Fatalf("%d acks queued after 500 DUPs, want at most 2", n)
+	}
+
+	// A flood of refused QoS 2 PUBLISHes.
+	p = joinAs(t, b, "flood", Properties{})
+	send(t, p, &Publish{Topic: "slow", QoS: 1, PacketID: 1})
+	for id := range uint16(150) {
+		if WritePacket(p, &Publish{Topic: "$x", QoS: 2, PacketID: id + 2}) != nil {
+			break // closed after the 0x93
+		}
+	}
+	// Not expectDisconnect: writes after the close may turn EOF into a reset.
+	if d := recvType[*Disconnect](t, p); d.ReasonCode != ReceiveMaximumExceeded {
+		t.Fatalf("DISCONNECT 0x%02X, want 0x93", byte(d.ReasonCode))
+	}
+}
+
+type countLogger struct {
+	t *testing.T
+	n atomic.Int32
+}
+
+func (l *countLogger) Printf(format string, args ...any) {
+	if strings.Contains(format, "dropping QoS 0") {
+		l.n.Add(1)
+	}
+	l.t.Logf(format, args...)
+}
+
+// TestLocal_DropLoggedOncePerEpisode: under sustained overload, handlers
+// finishing one at a time don't start a new drop episode each time.
+func TestLocal_DropLoggedOncePerEpisode(t *testing.T) {
+	localMaxBytes = 1000
+	t.Cleanup(func() { localMaxBytes = 64 << 20 })
+	l := &countLogger{t: t}
+	b, err := NewBroker(BrokerConfig{Listen: "127.0.0.1:0", Logger: l})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	ctx := context.Background()
+	step, done := make(chan struct{}), make(chan struct{}, 100)
+	t.Cleanup(func() { close(step) })
+	b.Subscribe(ctx, "d", 0, func(context.Context, *Message) error { <-step; done <- struct{}{}; return nil })
+	payload := make([]byte, 100)
+	for range 15 { // about 9 queued, the rest dropped
+		b.Publish(ctx, "d", payload, 0, false)
+	}
+	for range 5 { // one finishes, two more arrive: still overloaded
+		step <- struct{}{}
+		<-done
+		b.Publish(ctx, "d", payload, 0, false)
+		b.Publish(ctx, "d", payload, 0, false)
+	}
+	if n := l.n.Load(); n != 1 {
+		t.Fatalf("drop logged %d times, want once", n)
 	}
 }
