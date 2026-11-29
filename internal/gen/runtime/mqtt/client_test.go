@@ -345,12 +345,97 @@ func TestClient_ResendOnSessionPresent(t *testing.T) {
 		t.Fatalf("resent PUBREL %d", r.PacketID)
 	}
 	send(t, nc, &Puback{PacketID: p1.PacketID})
-	send(t, nc, &Pubcomp{PacketID: p2.PacketID})
+	// The server had completed the flow before the drop: 0x92 is still success.
+	send(t, nc, &Pubcomp{PacketID: p2.PacketID, ReasonCode: PacketIdentifierNotFound})
 	for _, res := range []chan error{res1, res2} {
 		if err := clientErr(t, res); err != nil {
 			t.Fatalf("Publish: %v", err)
 		}
 	}
+}
+
+func TestClient_ReissueOnSessionLost(t *testing.T) {
+	clientFastReconnect(t)
+	f := newClientFake(t)
+	c, nc, _ := f.dial(t, ClientConfig{ClientID: "lost", SessionExpiry: time.Hour}, &Connack{})
+	res1, res2 := make(chan error, 1), make(chan error, 1)
+	go func() { res1 <- c.Publish(context.Background(), "q", []byte("1"), 1, false) }()
+	p1 := recvType[*Publish](t, nc)
+	go func() { res2 <- c.Publish(context.Background(), "q", []byte("2"), 2, false) }()
+	p2 := recvType[*Publish](t, nc)
+	send(t, nc, &Pubrec{PacketID: p2.PacketID})
+	recvType[*Pubrel](t, nc)
+	nc.Close()
+
+	// No session on the server: QoS 2 past PUBREC is done, QoS 1 goes out as new.
+	nc, _ = f.accept(t, &Connack{})
+	if err := clientErr(t, res2); err != nil {
+		t.Fatalf("QoS 2 Publish past PUBREC: %v", err)
+	}
+	p := recvType[*Publish](t, nc)
+	if p.Dup || p.PacketID == p1.PacketID || string(p.Payload) != "1" {
+		t.Fatalf("re-issued PUBLISH %+v, old id %d", p, p1.PacketID)
+	}
+	send(t, nc, &Puback{PacketID: p.PacketID})
+	if err := clientErr(t, res1); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+}
+
+func TestClient_InboundQoS2DupAcrossReconnect(t *testing.T) {
+	clientFastReconnect(t)
+	f := newClientFake(t)
+	c, nc, _ := f.dial(t, ClientConfig{ClientID: "dup", SessionExpiry: time.Hour}, &Connack{})
+	h, got := clientCollect()
+	f.subscribe(t, c, nc, "q", 2, h)
+	send(t, nc, &Publish{QoS: 2, PacketID: 5, Topic: "q", Payload: []byte("x")})
+	clientNext(t, got)
+	recvType[*Pubrec](t, nc)
+	nc.Close() // before PUBREL
+
+	nc, _ = f.accept(t, &Connack{SessionPresent: true})
+	send(t, nc, &Publish{Dup: true, QoS: 2, PacketID: 5, Topic: "q", Payload: []byte("x")})
+	if r := recvType[*Pubrec](t, nc); r.PacketID != 5 {
+		t.Fatalf("PUBREC %d", r.PacketID)
+	}
+	send(t, nc, &Pubrel{PacketID: 5})
+	if pc := recvType[*Pubcomp](t, nc); pc.PacketID != 5 || pc.ReasonCode != Success {
+		t.Fatalf("PUBCOMP %+v", pc)
+	}
+	select { // a second Handler run would have finished before its PUBREC
+	case m := <-got:
+		t.Fatalf("duplicate delivered: %+v", m)
+	default:
+	}
+}
+
+// A resubscribe lost before its SUBACK is redone even when the next
+// CONNACK says Session Present.
+func TestClient_ResubscribeRetried(t *testing.T) {
+	clientFastReconnect(t)
+	f := newClientFake(t)
+	c, nc, _ := f.dial(t, ClientConfig{ClientID: "resub", SessionExpiry: time.Hour}, &Connack{})
+	h, _ := clientCollect()
+	f.subscribe(t, c, nc, "s", 1, h)
+	nc.Close()
+
+	nc, _ = f.accept(t, &Connack{}) // session lost: resubscribe
+	if s := recvType[*Subscribe](t, nc); len(s.Filters) != 1 || s.Filters[0].Filter != "s" || s.Filters[0].RetainHandling != 1 {
+		t.Fatalf("resubscribe %+v", s)
+	}
+	nc.Close() // before SUBACK
+
+	nc, _ = f.accept(t, &Connack{SessionPresent: true})
+	s := recvType[*Subscribe](t, nc)
+	if len(s.Filters) != 1 || s.Filters[0].Filter != "s" {
+		t.Fatalf("resubscribe %+v", s)
+	}
+	send(t, nc, &Suback{PacketID: s.PacketID, ReasonCodes: []ReasonCode{GrantedQoS1}})
+	clientQuiet(t, nc)
+	nc.Close()
+
+	nc, _ = f.accept(t, &Connack{SessionPresent: true}) // restored: nothing to redo
+	clientQuiet(t, nc)
 }
 
 func TestClient_SessionResume(t *testing.T) {

@@ -2,6 +2,7 @@ package mqtt
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -210,7 +211,8 @@ func (c *Client) Publish(ctx context.Context, topic string, payload []byte, qos 
 	if qos > 2 || !validTopicName(topic) {
 		return fmt.Errorf("mqtt: invalid publish topic %q or QoS %d", topic, qos)
 	}
-	p := &Publish{Topic: topic, Payload: payload, QoS: qos, Retain: retain}
+	// A copy: the packet can sit in the write queue, or be resent, after Publish returns.
+	p := &Publish{Topic: topic, Payload: bytes.Clone(payload), QoS: qos, Retain: retain}
 	if qos > 0 {
 		p.PacketID = 1 // only to measure the size
 	}
@@ -254,6 +256,7 @@ func (c *Client) Subscribe(ctx context.Context, filter string, qos byte, h Handl
 	_, inner, _ := splitShare(filter)
 	sub := &clientSub{qos: qos, h: h, match: inner}
 	c.mu.Lock()
+	prev := c.subs[filter]
 	c.subs[filter] = sub // registered first so messages arriving with the SUBACK find it
 	c.notify()
 	c.mu.Unlock()
@@ -261,7 +264,11 @@ func (c *Client) Subscribe(ctx context.Context, filter string, qos byte, h Handl
 	if err != nil {
 		c.mu.Lock()
 		if c.subs[filter] == sub {
-			delete(c.subs, filter)
+			if prev != nil {
+				c.subs[filter] = prev // a failed re-Subscribe keeps the working Handler
+			} else {
+				delete(c.subs, filter)
+			}
 		}
 		c.mu.Unlock()
 	}
@@ -400,10 +407,20 @@ func (c *Client) dial(ctx context.Context) (*clientConn, error) {
 	if err != nil {
 		return nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { nc.SetDeadline(time.Unix(1, 0)) })
+	// quit ends a connection whose CONNACK was accepted but which is not
+	// used, with DISCONNECT 0x00 so the server does not publish the will.
+	quit := func(err error) (*clientConn, error) {
+		nc.SetWriteDeadline(time.Now().Add(time.Second))
+		WritePacket(nc, &Disconnect{ReasonCode: NormalDisconnection})
+		nc.Close()
+		return nil, err
+	}
+	dl, _ := ctx.Deadline()
+	nc.SetDeadline(dl)
+	stop := context.AfterFunc(ctx, func() { nc.SetReadDeadline(time.Unix(1, 0)) })
 	ack, br, err := c.handshake(nc)
 	if !stop() && err == nil {
-		err = ctx.Err()
+		return quit(ctx.Err())
 	}
 	if err != nil {
 		nc.Close()
@@ -436,8 +453,7 @@ func (c *Client) dial(ctx context.Context) (*clientConn, error) {
 		c.connect.ClientID = pr.AssignedClientIdentifier
 	}
 	if !c.install(cc, ack.SessionPresent) {
-		nc.Close()
-		return nil, ErrClientClosed
+		return quit(ErrClientClosed)
 	}
 	go cc.writeLoop()
 	go cc.readLoop()
@@ -562,7 +578,9 @@ func (cc *clientConn) writeLoop() {
 			// stops lastRecv, not our obligation [MQTT-3.1.2-20].
 			recv := cc.lastRecv.Load()
 			silent := now.Sub(time.Unix(0, recv)) >= cc.keepAlive && (pingAt == 0 || recv >= pingAt)
-			if now.Sub(lastSent) >= cc.keepAlive || silent {
+			// At 3/4 of the interval: with the KA/4 tick, a PINGREQ then always
+			// leaves within one interval of the last packet sent [MQTT-3.1.2-20].
+			if now.Sub(lastSent) >= cc.keepAlive*3/4 || silent {
 				pingAt = now.UnixNano()
 				cc.enqueue(&Pingreq{}, nil)
 			}

@@ -26,6 +26,7 @@ type clientSession struct {
 	lastID   uint16
 	sending  int                  // publishes sent on this connection without their final ack: the send quota (§4.9)
 	inbound  map[uint16]*clientIn // the server's QoS 2 identifiers, from PUBLISH to PUBREL
+	resub    bool                 // a resubscribe is due: the last one was skipped, lost or refused
 }
 
 type clientSub struct {
@@ -37,15 +38,16 @@ type clientSub struct {
 // clientOp is one exchange holding a packet identifier: a QoS > 0 PUBLISH or
 // a SUBSCRIBE.
 type clientOp struct {
-	id   uint16
-	pub  *Publish // nil for a SUBSCRIBE
-	sub  *Subscribe
-	size int
-	sent bool // PUBLISH (or, once rec, PUBREL) sent on the current connection
-	dup  bool // PUBLISH sent before: a resend sets DUP [MQTT-3.3.1-1]
-	rec  bool // QoS 2: PUBREC received, waiting for PUBCOMP
-	done chan struct{}
-	err  error
+	id    uint16
+	pub   *Publish // nil for a SUBSCRIBE
+	sub   *Subscribe
+	size  int
+	sent  bool // PUBLISH (or, once rec, PUBREL) sent on the current connection
+	dup   bool // PUBLISH sent before: a resend sets DUP [MQTT-3.3.1-1]
+	rec   bool // QoS 2: PUBREC received, waiting for PUBCOMP
+	resub bool // the SUBSCRIBE restores c.subs
+	done  chan struct{}
+	err   error
 }
 
 type clientIn struct{ acked bool } // the Handler returned and PUBREC was sent
@@ -93,11 +95,7 @@ func (c *Client) publishAcked(ctx context.Context, p *Publish, size int) error {
 	}
 	if !op.dup {
 		c.complete(op, nil) // never sent: free the identifier
-	} else {
-		// A sent one keeps its identifier until the real ack (notes §3
-		// pitfall) and may be resent, so it no longer shares the caller's buffer.
-		op.pub.Payload = slices.Clone(op.pub.Payload)
-	}
+	} // a sent one keeps its identifier until the real ack (notes §3 pitfall)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -210,6 +208,8 @@ func (c *Client) install(cc *clientConn, present bool) bool {
 			op.id, op.dup = c.newID(), false
 			c.inflight[op.id] = op
 		}
+	}
+	if !present || c.resub {
 		c.resubscribe(cc)
 	}
 	// With Session Present the server keeps our subscriptions, and pump
@@ -222,20 +222,23 @@ func (c *Client) install(cc *clientConn, present bool) bool {
 	return true
 }
 
-// resubscribe restores every desired subscription in one SUBSCRIBE, with
-// Retain Handling 1 so retained messages are not replayed to Handlers that
-// already saw them (notes §4.2). c.mu is held.
+// resubscribe restores every desired subscription in one SUBSCRIBE. Retain
+// Handling 1 sends retained messages only for subscriptions the server did
+// not have: after Session Present 0 Handlers get the current retained state,
+// while a repeat into a session that kept them replays nothing (notes §4.2).
+// c.resub stays set until a SUBACK accepts every filter. c.mu is held.
 // shortcut: one packet for all filters; split it if a server's Maximum
 // Packet Size can't hold them all.
 func (c *Client) resubscribe(cc *clientConn) {
-	if len(c.subs) == 0 || !c.idFree() {
+	c.resub = len(c.subs) > 0
+	if !c.resub || !c.idFree() {
 		return
 	}
 	s := &Subscribe{}
 	for f, sub := range c.subs {
 		s.Filters = append(s.Filters, SubscribeFilter{Filter: f, MaximumQoS: sub.qos, RetainHandling: 1})
 	}
-	c.send(cc, &clientOp{sub: s, done: make(chan struct{})})
+	c.send(cc, &clientOp{sub: s, resub: true, done: make(chan struct{})})
 }
 
 // lost detaches cc after its goroutines exit. In-flight publishes stay in
@@ -343,7 +346,7 @@ func (c *Client) acked(cc *clientConn, t PacketType, a *Puback) {
 		qos = op.pub.QoS
 	}
 	var err error
-	if a.ReasonCode >= 0x80 {
+	if a.ReasonCode >= 0x80 && t != TypePubcomp { // PUBCOMP 0x92 in recovery: the server already completed the flow
 		err = &ReasonError{Op: "publish", Code: a.ReasonCode, Reason: a.Properties.ReasonString}
 	}
 	switch {
@@ -353,7 +356,7 @@ func (c *Client) acked(cc *clientConn, t PacketType, a *Puback) {
 		op.rec = true
 		cc.enqueue(&Pubrel{PacketID: a.PacketID}, nil) // inline, so in PUBREC order [MQTT-4.3.3-4], [MQTT-4.6.0-4]
 	case t == TypePuback && qos == 1, t == TypePubrec, t == TypePubcomp && op != nil && op.rec:
-		c.complete(op, err) // PUBCOMP 0x92 (recovery) is below 0x80, so not an error
+		c.complete(op, err)
 		c.pump()
 	} // other acks for identifiers not in flight are ignored
 }
@@ -376,6 +379,9 @@ func (c *Client) subacked(p *Suback) error {
 		}
 	}
 	err := errors.Join(errs...)
+	if op.resub && err == nil {
+		c.resub = false
+	}
 	c.complete(op, err)
 	return err
 }
