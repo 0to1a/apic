@@ -24,8 +24,8 @@ func (b *Broker) login(clientID, username string, password []byte) (bool, *User)
 			named = u
 		}
 	}
-	if b.cfg.Auth != nil {
-		return b.cfg.Auth(clientID, username, password), named
+	if auth := b.cfg.Auth; auth != nil {
+		return b.callUser("Auth", func() bool { return auth(clientID, username, password) }), named
 	}
 	return len(b.cfg.Users) == 0, nil
 }
@@ -45,5 +45,17 @@ func (c *brokerConn) allowed(topic string, write bool) bool {
 		return false
 	}
 	acl := c.b.cfg.ACL
-	return acl == nil || acl(c.id, c.connect.Username, topic, write)
+	return acl == nil || c.b.callUser("ACL", func() bool { return acl(c.id, c.connect.Username, topic, write) })
+}
+
+// callUser runs a user callback, treating a panic as a refusal so a bug in it
+// cannot crash the application (as for Handler panics, R12).
+func (b *Broker) callUser(name string, f func() bool) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			b.log.Printf("mqtt: %s callback panicked: %v", name, r)
+			ok = false
+		}
+	}()
+	return f()
 }

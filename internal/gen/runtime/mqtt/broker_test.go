@@ -239,6 +239,30 @@ func TestBroker_AuthFunc(t *testing.T) {
 	}
 }
 
+func TestBroker_CallbackPanicsDeny(t *testing.T) {
+	b := startBroker(t, BrokerConfig{
+		Auth: func(clientID, username string, password []byte) bool {
+			if username == "boom" {
+				panic("auth bug")
+			}
+			return true
+		},
+		ACL: func(clientID, username, topic string, write bool) bool { panic("acl bug") },
+	})
+	nc := dialBroker(t, b)
+	if ack := connect(t, nc, &Connect{CleanStart: true, UsernameFlag: true, Username: "boom"}); ack.ReasonCode != BadUserNameOrPassword {
+		t.Fatalf("CONNACK 0x%02X, want 0x86", byte(ack.ReasonCode))
+	}
+	nc = dialBroker(t, b)
+	mustConnect(t, nc, "ok")
+	send(t, nc, &Subscribe{PacketID: 1, Filters: []SubscribeFilter{{Filter: "a"}}})
+	if sa := recvType[*Suback](t, nc); len(sa.ReasonCodes) != 1 || sa.ReasonCodes[0] != NotAuthorized {
+		t.Fatalf("SUBACK %+v, want 0x87", sa)
+	}
+	send(t, nc, &Pingreq{})
+	recvType[*Pingresp](t, nc)
+}
+
 func TestBroker_MalformedClosesConn(t *testing.T) {
 	b := startBroker(t, BrokerConfig{})
 	nc := dialBroker(t, b)

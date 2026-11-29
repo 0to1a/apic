@@ -261,6 +261,7 @@ func (c *brokerConn) writeLoop() {
 			}
 			c.nc.SetWriteDeadline(time.Now().Add(writeTimeout))
 			if err := WritePacket(c.nc, p); err != nil {
+				c.b.log.Printf("mqtt: client %q: write %T: %v", c.id, p, err)
 				c.mu.Lock()
 				c.closing = true
 				c.mu.Unlock()
