@@ -1,6 +1,7 @@
 package mqtt
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -339,6 +340,80 @@ func TestBroker_CloseDisconnectsClients(t *testing.T) {
 	var ne net.Error
 	if _, err := ReadPacket(idle, 0); err == nil || errors.As(err, &ne) && ne.Timeout() {
 		t.Fatalf("idle connection: %v, want closed", err)
+	}
+}
+
+// A client that floods PINGREQ and then reads slowly, never stalling a single
+// write for writeTimeout, must not hold Close up until its backlog drains.
+func TestBroker_CloseBoundedWithSlowReader(t *testing.T) {
+	old := writeTimeout
+	writeTimeout = time.Second
+	t.Cleanup(func() { writeTimeout = old })
+	b, err := NewBroker(BrokerConfig{Listen: "127.0.0.1:0", Logger: testLogger{t}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Start(); err != nil {
+		t.Fatal(err)
+	}
+	nc := dialBroker(t, b)
+	nc.SetDeadline(time.Time{})
+	mustConnect(t, nc, "flood")
+	flood := bytes.Repeat([]byte{0xC0, 0x00}, 2000000) // 2M PINGREQ → 4 MB of PINGRESP, more than the socket buffers hold
+	if _, err := nc.Write(flood); err != nil {
+		t.Fatal(err)
+	}
+	go func() { // drains about 400 KB/s (~10s for the backlog); every write completes well within writeTimeout
+		buf := make([]byte, 16<<10)
+		for {
+			if _, err := nc.Read(buf); err != nil {
+				return
+			}
+			time.Sleep(40 * time.Millisecond)
+		}
+	}()
+	time.Sleep(200 * time.Millisecond) // let the broker queue the backlog
+	start := time.Now()
+	closed := make(chan struct{})
+	go func() { b.Close(); close(closed) }()
+	select {
+	case <-closed:
+		if d := time.Since(start); d > 3*time.Second {
+			t.Fatalf("Close took %v", d)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Close did not return within 30s")
+	}
+}
+
+func TestBroker_ConcurrentCloseWaits(t *testing.T) {
+	old := writeTimeout
+	writeTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { writeTimeout = old })
+	b, err := NewBroker(BrokerConfig{Listen: "127.0.0.1:0", Logger: testLogger{t}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Start(); err != nil {
+		t.Fatal(err)
+	}
+	nc := dialBroker(t, b)
+	mustConnect(t, nc, "stuck")
+	// Never read: the broker's writer blocks, so the first Close waits ~writeTimeout.
+	nc.Write(bytes.Repeat([]byte{0xC0, 0x00}, 500000))
+	go b.Close()
+	for closing := false; !closing; {
+		b.mu.Lock()
+		closing = b.closed
+		b.mu.Unlock()
+		time.Sleep(time.Millisecond)
+	}
+	b.Close()
+	b.mu.Lock()
+	n := len(b.conns)
+	b.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("second Close returned with %d connections still open", n)
 	}
 }
 

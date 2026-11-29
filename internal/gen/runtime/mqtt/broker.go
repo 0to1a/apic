@@ -52,6 +52,7 @@ type Broker struct {
 	pending map[net.Conn]struct{}  // accepted sockets whose CONNECT is not yet accepted
 	conns   map[string]*brokerConn // connected clients by Client ID
 	wg      sync.WaitGroup         // accept loops and connection goroutines
+	down    chan struct{}          // closed when Close has finished
 }
 
 // NewBroker validates cfg, applies defaults and returns a broker that is not
@@ -94,6 +95,7 @@ func NewBroker(cfg BrokerConfig) (*Broker, error) {
 		log:     cfg.Logger,
 		pending: map[net.Conn]struct{}{},
 		conns:   map[string]*brokerConn{},
+		down:    make(chan struct{}),
 	}, nil
 }
 
@@ -145,11 +147,14 @@ func (b *Broker) Addr() net.Addr {
 }
 
 // Close stops the listeners, sends DISCONNECT 0x8B (Server shutting down) to
-// every connected client and returns once all connections are closed.
+// every connected client and returns once all connections are closed, also
+// when called again or concurrently. Each connection gets at most writeTimeout
+// to flush its DISCONNECT.
 func (b *Broker) Close() error {
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
+		<-b.down
 		return nil
 	}
 	b.closed = true
@@ -164,6 +169,7 @@ func (b *Broker) Close() error {
 	}
 	b.mu.Unlock()
 	b.wg.Wait()
+	close(b.down)
 	return nil
 }
 

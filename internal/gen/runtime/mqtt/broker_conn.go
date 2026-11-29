@@ -12,9 +12,12 @@ import (
 
 const (
 	connectTimeout = 10 * time.Second // TLS handshake + CONNECT must arrive within this (§3.1.4)
-	writeTimeout   = 10 * time.Second // per packet; a client that stops reading is dropped
 	maxClientIDLen = 256              // bytes; more than the spec's 23 [MQTT-3.1.3-5], bounded against abuse
 )
+
+// writeTimeout bounds each packet write and, once closing, the whole shutdown;
+// a client that stops reading is dropped. A variable so tests can shorten it.
+var writeTimeout = 10 * time.Second
 
 // brokerConn is one network connection after its CONNECT was accepted. The
 // read loop runs on the serve goroutine; one writer goroutine owns all socket
@@ -72,6 +75,9 @@ func (b *Broker) handshake(nc net.Conn, br *bufio.Reader) *brokerConn {
 		WriteConnackUnsupportedV311(nc)
 		return nil
 	case errors.As(err, &pe):
+		if !validReason(TypeConnack, pe.Code) {
+			pe.Code = ProtocolErrorCode
+		}
 		return refuse(pe.Code)
 	case err != nil:
 		return nil
@@ -127,8 +133,8 @@ func (c *brokerConn) readLoop(br *bufio.Reader) {
 		var ne net.Error
 		switch {
 		case err == nil:
-			if !c.handle(p) {
-				return
+			if c.isClosing() || !c.handle(p) {
+				return // a closing connection (taken over, broker closing) handles nothing more
 			}
 			continue
 		case errors.As(err, &pe):
@@ -218,8 +224,10 @@ func (c *brokerConn) fail(code ReasonCode, err error) {
 }
 
 // enqueue hands p to the writer without blocking and reports whether it was
-// accepted. A *Disconnect or nil (close silently) is the final packet: the
-// writer closes the socket after it and later packets are discarded.
+// accepted. A *Disconnect or nil (close silently) is the final packet: later
+// packets are discarded, packets still queued are skipped (except CONNACK),
+// and the socket gets one absolute write deadline, so the whole shutdown
+// takes at most writeTimeout however large the backlog.
 // Task 5 bounds PUBLISH by MaxQueued before calling it; acks are never dropped.
 func (c *brokerConn) enqueue(p Packet) bool {
 	c.mu.Lock()
@@ -229,6 +237,7 @@ func (c *brokerConn) enqueue(p Packet) bool {
 	}
 	if _, final := p.(*Disconnect); final || p == nil {
 		c.closing = true
+		c.nc.SetWriteDeadline(time.Now().Add(writeTimeout))
 	}
 	c.queue = append(c.queue, p)
 	select {
@@ -236,6 +245,12 @@ func (c *brokerConn) enqueue(p Packet) bool {
 	default:
 	}
 	return true
+}
+
+func (c *brokerConn) isClosing() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closing
 }
 
 // shutdown closes the connection after sending DISCONNECT code. It is safe
@@ -259,7 +274,9 @@ func (c *brokerConn) writeLoop() {
 			if p == nil {
 				return
 			}
-			c.nc.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if !c.arm(p) {
+				continue
+			}
 			if err := WritePacket(c.nc, p); err != nil {
 				c.b.log.Printf("mqtt: client %q: write %T: %v", c.id, p, err)
 				c.mu.Lock()
@@ -272,4 +289,22 @@ func (c *brokerConn) writeLoop() {
 			}
 		}
 	}
+}
+
+// arm reports whether to write p and, while the connection is open, gives the
+// write its own deadline. Once closing, only CONNACK (always first) and the
+// final DISCONNECT are written, under the deadline set by enqueue. Checking
+// and setting under c.mu means enqueue's deadline is never overwritten.
+func (c *brokerConn) arm(p Packet) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closing {
+		switch p.(type) {
+		case *Connack, *Disconnect:
+			return true
+		}
+		return false
+	}
+	c.nc.SetWriteDeadline(time.Now().Add(writeTimeout))
+	return true
 }
