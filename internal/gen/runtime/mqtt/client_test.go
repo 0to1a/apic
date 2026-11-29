@@ -439,7 +439,6 @@ func TestClient_ResubscribeRetried(t *testing.T) {
 }
 
 func TestClient_SessionResume(t *testing.T) {
-	t.Skip("needs broker sessions (Task 6)")
 	ctx := clientTestCtx(t)
 	b := startBroker(t, BrokerConfig{})
 	cfg := ClientConfig{URL: clientBrokerURL(b), ClientID: "resume", SessionExpiry: time.Hour, Logger: testLogger{t}}
@@ -572,7 +571,6 @@ func TestClient_Close(t *testing.T) {
 }
 
 func TestClient_Will(t *testing.T) {
-	t.Skip("needs broker will messages (Task 6)")
 	ctx := clientTestCtx(t)
 	b := startBroker(t, BrokerConfig{})
 	watcher := clientTestDial(t, ClientConfig{URL: clientBrokerURL(b)})
