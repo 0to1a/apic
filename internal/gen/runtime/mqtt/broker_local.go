@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 )
 
-// localQueue is the per-worker queue of the broker's in-process dispatcher
-// (R13: one dispatcher, GOMAXPROCS workers, for every local subscription).
-const localQueue = 64
+// localMaxBytes bounds the payload and topic bytes queued for in-process
+// handlers before QoS 0 deliveries are dropped (R21); QoS ≥ 1 is always
+// queued. A variable so tests can shrink it.
+var localMaxBytes int64 = 64 << 20
 
 var errBrokerClosed = errors.New("mqtt: broker closed")
 
@@ -20,14 +22,29 @@ type localTarget struct {
 	qos byte
 }
 
-// localKey carries a message's []localTarget through the dispatcher.
-type localKey struct{}
+// localJob is one message for the in-process handlers it matched.
+type localJob struct {
+	m       *Message
+	targets []localTarget
+	ack     *ackTicket // released once the targets have returned; nil for none
+	size    int64      // counted in Broker.localBytes
+}
+
+// localWorker is one worker of the broker's single in-process pool (R13):
+// an unbounded FIFO, so queueing never blocks (R21), drained by one
+// goroutine. A topic always maps to the same worker, which keeps its
+// messages in order while different topics run in parallel.
+type localWorker struct {
+	mu   sync.Mutex
+	jobs []localJob
+	wake chan struct{} // 1-buffered
+}
 
 // Publish routes a message from the application to network and in-process
-// subscribers. It is not subject to ACL and may publish under $SYS. With QoS
-// ≥ 1 it returns once the broker has routed the message; it blocks while the
-// in-process queue for the topic is full, until ctx ends.
-func (b *Broker) Publish(ctx context.Context, topic string, payload []byte, qos byte, retain bool) error {
+// subscribers. It is not subject to ACL and may publish under $SYS. It never
+// blocks on subscribers; with QoS ≥ 1 it returns once the broker has routed
+// the message. ctx is not used: nothing waits.
+func (b *Broker) Publish(_ context.Context, topic string, payload []byte, qos byte, retain bool) error {
 	if !validTopicName(topic) || qos > 2 {
 		return fmt.Errorf("mqtt: publish: invalid topic %q or QoS %d", topic, qos)
 	}
@@ -35,87 +52,123 @@ func (b *Broker) Publish(ctx context.Context, topic string, payload []byte, qos 
 		return errBrokerClosed
 	}
 	// The payload is kept (retained, queued for sessions): don't share the caller's buffer.
-	return b.publishAll(ctx, &message{topic: topic, payload: bytes.Clone(payload), qos: qos, retain: retain})
+	b.publish(&message{topic: topic, payload: bytes.Clone(payload), qos: qos, retain: retain}, nil)
+	return nil
 }
 
 // Subscribe registers h for messages matching filter, delivered at QoS
-// min(publish, qos), starting with the matching retained messages. Handlers
-// run on the broker's dispatcher: in order per topic, in parallel across
-// topics; a network publisher's QoS ≥ 1 ack waits until they return (R5).
-// Local subscriptions are not subject to ACL and are not network clients.
-// Shared subscriptions are not supported in process.
-func (b *Broker) Subscribe(ctx context.Context, filter string, qos byte, h Handler) error {
+// min(publish, qos), starting with the matching retained messages, which
+// come before any later live message. Handlers run on the broker's worker
+// pool: in order per topic, in parallel across topics; a network publisher's
+// QoS ≥ 1 ack waits until they return (R5). Local subscriptions are not
+// subject to ACL and are not network clients. Shared subscriptions are not
+// supported in process. It never blocks on handlers.
+func (b *Broker) Subscribe(_ context.Context, filter string, qos byte, h Handler) error {
 	if _, _, shared := splitShare(filter); shared || !validTopicFilter(filter) || qos > 2 || h == nil {
 		return fmt.Errorf("mqtt: subscribe: invalid filter %q, QoS %d or nil handler", filter, qos)
 	}
 	if b.ctx.Err() != nil {
 		return errBrokerClosed
 	}
-	t := localTarget{h, qos}
+	t := []localTarget{{h, qos}}
 	b.routeMu.Lock()
 	sub := b.localSubs[filter]
 	sub.s = b.local
 	sub.opts.Filter = filter
-	sub.local = append(slices.Clip(sub.local), t) // copy on write: routed copies of the old slice stay valid
+	sub.local = append(slices.Clip(sub.local), t[0]) // copy on write: routed copies of the old slice stay valid
 	b.localSubs[filter] = sub
 	b.addSub(filter, sub)
-	var retained []*message
+	dropping := false
 	for topic, m := range b.retained {
 		if m.expired() {
 			delete(b.retained, topic)
 		} else if matchTopic(filter, topic) {
-			retained = append(retained, m)
+			dropping = b.postLocal(m, true, t, nil) || dropping // under routeMu: before live messages
 		}
 	}
 	b.routeMu.Unlock()
-	for _, m := range retained {
-		if err := b.deliverLocal(ctx, localMessage(m, true), []localTarget{t}, nil); err != nil {
-			return err
-		}
-	}
+	b.logLocalDrop(dropping)
 	return nil
 }
 
-// publishAll routes m to network sessions and in-process subscriptions,
-// blocking while the in-process queue is full. No lock may be held.
-func (b *Broker) publishAll(ctx context.Context, m *message) error {
-	if _, local := b.publish(m); len(local) > 0 {
-		return b.deliverLocal(ctx, localMessage(m, false), local, nil)
-	}
-	return nil
-}
-
-func localMessage(m *message, retain bool) *Message {
-	return &Message{Topic: m.topic, Payload: m.payload, QoS: m.qos, Retain: retain}
-}
-
-// deliverLocal submits m for targets to the dispatcher; done (may be nil)
-// runs once they have returned, in submission order. It blocks while the
-// topic's queue is full, until ctx ends or the broker closes, so it must be
-// called with no lock held.
-func (b *Broker) deliverLocal(ctx context.Context, m *Message, targets []localTarget, done func()) error {
-	ctx, cancel := context.WithCancel(context.WithValue(ctx, localKey{}, targets))
-	defer cancel()
-	defer context.AfterFunc(b.ctx, cancel)()
-	return b.disp.submit(ctx, m, done)
-}
-
-// runLocal is the dispatcher's Handler: it calls each target of m.
-func (b *Broker) runLocal(ctx context.Context, m *Message) error {
-	targets, _ := ctx.Value(localKey{}).([]localTarget)
-	var errs []error
+// postLocal queues m for targets without blocking; ack (may be nil) gets a
+// hold released once they have returned. Over localMaxBytes, a delivery that
+// is QoS 0 for every target is dropped instead; postLocal reports whether
+// that starts a drop episode, for the caller to log once no lock is held.
+// Routing calls it under routeMu, which fixes the order of local deliveries.
+func (b *Broker) postLocal(m *message, retain bool, targets []localTarget, ack *ackTicket) (startsDropping bool) {
+	var qos byte
 	for _, t := range targets {
-		mm := *m
-		mm.QoS = min(m.QoS, t.qos)
-		if err := callHandler(ctx, t.h, &mm); err != nil {
-			errs = append(errs, err)
-		}
+		qos = max(qos, min(m.qos, t.qos))
 	}
-	return errors.Join(errs...)
+	size := int64(len(m.topic) + len(m.payload))
+	if qos == 0 && b.localBytes.Load()+size > localMaxBytes {
+		return b.localOver.CompareAndSwap(false, true)
+	}
+	b.localBytes.Add(size)
+	if ack != nil {
+		ack.hold++ // the ticket is not shared yet: postLocal runs on the publisher's read loop
+	}
+	w := b.workers[dispatchWorker(m.topic, len(b.workers))]
+	w.mu.Lock()
+	w.jobs = append(w.jobs, localJob{m: &Message{Topic: m.topic, Payload: m.payload, QoS: m.qos, Retain: retain}, targets: targets, ack: ack, size: size})
+	w.mu.Unlock()
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+	return false
 }
 
-// callHandler runs h, turning a panic into an error so the other targets of
-// the message still run (R12).
+func (b *Broker) logLocalDrop(start bool) {
+	if start {
+		b.log.Printf("mqtt: in-process queue over %d bytes, dropping QoS 0 messages for local subscriptions", localMaxBytes)
+	}
+}
+
+// localWork runs w's jobs in order until Close, finishing what is queued.
+func (b *Broker) localWork(w *localWorker) {
+	defer b.localWG.Done()
+	for {
+		w.mu.Lock()
+		if len(w.jobs) == 0 {
+			w.mu.Unlock()
+			select {
+			case <-w.wake:
+				continue
+			case <-b.localStop:
+			}
+			w.mu.Lock()
+			if len(w.jobs) == 0 {
+				w.mu.Unlock()
+				return
+			}
+		}
+		j := w.jobs[0]
+		w.jobs[0] = localJob{}
+		w.jobs = w.jobs[1:]
+		w.mu.Unlock()
+		b.runLocal(j)
+	}
+}
+
+// runLocal calls each target of j with no lock held, then releases its ack.
+func (b *Broker) runLocal(j localJob) {
+	for _, t := range j.targets {
+		m := *j.m
+		m.QoS = min(m.QoS, t.qos)
+		if err := callHandler(context.Background(), t.h, &m); err != nil {
+			b.log.Printf("mqtt: handler for topic %q: %v", m.Topic, err)
+		}
+	}
+	if b.localBytes.Add(-j.size) <= localMaxBytes {
+		b.localOver.Store(false) // the next drop starts a new episode
+	}
+	j.ack.release()
+}
+
+// callHandler runs h, turning a panic into an error so the worker and the
+// other targets of the message survive (R12).
 func callHandler(ctx context.Context, h Handler, m *Message) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -125,29 +178,59 @@ func callHandler(ctx context.Context, h Handler, m *Message) (err error) {
 	return h(ctx, m)
 }
 
-// ackAfter sends ack (nil for QoS 0) for a PUBLISH from c once the in-process
-// handlers in local have returned (R5). While an earlier ack still waits,
-// later ones go through the dispatcher too, so acks leave in PUBLISH order
-// [MQTT-4.6.0-2/3]. Called from the read loop, which blocks while the
-// dispatcher queue is full; Keep Alive is paused meanwhile (R8).
-func (c *brokerConn) ackAfter(topic string, m *message, local []localTarget, ack Packet) {
-	if len(local) == 0 && (ack == nil || c.waiting.Load() == 0) {
-		if ack != nil {
-			c.enqueue(ack)
-		}
+// ackTicket is a QoS > 0 PUBLISH's ack waiting on its connection's ack FIFO
+// (brokerConn.acks): sent once nothing holds it and every earlier ack is
+// sent, so acks leave in PUBLISH order per connection [MQTT-4.6.0-2/3] and
+// after the in-process handlers return (R5). Holds: one for routing, one per
+// queued local job. Guarded by c.mu once queued.
+type ackTicket struct {
+	c    *brokerConn
+	p    Packet // set when routing is done
+	hold int
+}
+
+// queueAck queues t with its ack p and drops the routing hold. Called from
+// the read loop after routing.
+func (c *brokerConn) queueAck(t *ackTicket, p Packet) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t.p = p
+	t.hold--
+	c.acks = append(c.acks, t)
+	c.flushAcksLocked()
+}
+
+// release drops a hold on t, sending what is ready. Never blocks.
+func (t *ackTicket) release() {
+	if t == nil {
 		return
 	}
-	var done func()
-	if ack != nil {
-		c.waiting.Add(1)
-		done = func() {
-			c.enqueue(ack) // before the decrement: a later direct ack must not overtake it
-			c.waiting.Add(-1)
+	t.c.mu.Lock()
+	defer t.c.mu.Unlock()
+	t.hold--
+	t.c.flushAcksLocked()
+}
+
+// flushAcksLocked sends the acks at the head of the FIFO that nothing holds.
+// c.mu is held.
+func (c *brokerConn) flushAcksLocked() {
+	for len(c.acks) > 0 && c.acks[0].hold == 0 {
+		c.enqueueLocked(c.acks[0].p)
+		c.acks[0] = nil
+		c.acks = c.acks[1:]
+	}
+}
+
+// waitingPubacks counts QoS 1 acks queued and not yet sent, which count
+// against our Receive Maximum like unreleased QoS 2 ids (§4.9).
+func (c *brokerConn) waitingPubacks() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, t := range c.acks {
+		if _, ok := t.p.(*Puback); ok {
+			n++
 		}
 	}
-	lm := &Message{Topic: topic}
-	if m != nil {
-		lm = localMessage(m, false)
-	}
-	c.b.deliverLocal(c.b.ctx, lm, local, done) // fails only when the broker closes
+	return n
 }

@@ -260,10 +260,10 @@ func (s *session) pump() {
 		return
 	}
 	for s.quota > 0 && len(s.resend) > 0 {
-		f := s.inflight[s.resend[0]]
+		id := s.resend[0]
 		s.resend = s.resend[1:]
-		if f != nil && !f.released { // else acknowledged meanwhile
-			s.resendFlight(f)
+		if f := s.inflight[id]; f != nil && !f.released { // else acknowledged meanwhile
+			s.resendFlight(id, f)
 		}
 	}
 	for s.quota > 0 && len(s.resend) == 0 && len(s.pending) > 0 {
@@ -282,14 +282,33 @@ func (s *session) pump() {
 	}
 }
 
-// resendFlight resends f's PUBLISH with DUP [MQTT-3.3.1-1], taking send
-// quota. s.mu is held and s.conn is set.
-func (s *session) resendFlight(f *flight) {
+// resendFlight resends in-flight message id with DUP [MQTT-3.3.1-1], taking
+// send quota. One now larger than the client's Maximum Packet Size counts as
+// delivered and is dropped [MQTT-3.1.2-24/25]. s.mu is held and s.conn is set.
+func (s *session) resendFlight(id uint16, f *flight) {
+	if !s.fits(f.pub) {
+		s.held -= f.size
+		delete(s.inflight, id)
+		return
+	}
 	p := *f.pub // a copy: a dead connection's writer may still hold the old one
 	p.Dup = true
 	f.pub = &p
 	s.quota--
 	s.conn.enqueue(&p)
+}
+
+// fits reports whether p is within the client's Maximum Packet Size,
+// counting it as dropped if not. s.conn is set.
+func (s *session) fits(p *Publish) bool {
+	if limit := s.conn.connect.Properties.MaximumPacketSize; limit != nil {
+		var n byteCounter
+		if WritePacket(&n, p); n > byteCounter(*limit) {
+			s.dropped++
+			return false
+		}
+	}
+	return true
 }
 
 // packet builds the PUBLISH for d, or returns nil when d must be discarded:
@@ -305,12 +324,8 @@ func (s *session) packet(d delivery, id uint16) *Publish {
 		left := uint32((d.m.expiry.Sub(timeNow()) + time.Second - 1) / time.Second) // rounded up: never 0 before expiry
 		p.Properties.MessageExpiryInterval = &left                                  // [MQTT-3.3.2-6]
 	}
-	if limit := s.conn.connect.Properties.MaximumPacketSize; limit != nil {
-		var n byteCounter
-		if WritePacket(&n, p); n > byteCounter(*limit) {
-			s.dropped++
-			return nil
-		}
+	if !s.fits(p) {
+		return nil
 	}
 	return p
 }
@@ -382,7 +397,7 @@ func (s *session) acked(c *brokerConn, p Packet) {
 // The old session's will (notes §2.3 step 4) is published if that session
 // ends now, or if its connection was live and the will has no delay; a will
 // still waiting for its delay is cancelled [MQTT-3.1.3-9]. It is published
-// after b.mu is released, as publishing may block on the dispatcher.
+// after b.mu is released, as publishing runs the user ACL callback.
 func (b *Broker) attach(c *brokerConn, ack *Connack) ReasonCode {
 	b.mu.Lock()
 	old := b.conns[c.id]
@@ -454,7 +469,7 @@ func (s *session) resume(c *brokerConn) {
 		case f.released:
 			c.enqueue(&Pubrel{PacketID: id}) // [MQTT-4.3.3-6]; not a PUBLISH, takes no quota
 		case s.quota > 0 && len(s.resend) == 0:
-			s.resendFlight(f)
+			s.resendFlight(id, f)
 		default:
 			s.resend = append(s.resend, id) // when acks free quota, still before pending
 		}
@@ -516,13 +531,16 @@ func (b *Broker) schedule(s *session) {
 }
 
 // offlineTimer publishes the will of a session still offline since gen and,
-// with end, ends the session [MQTT-4.1.0-2].
+// with end, ends the session [MQTT-4.1.0-2]. It counts in b.wg, so Close
+// waits for a will it is routing.
 func (b *Broker) offlineTimer(s *session, gen uint64, end bool) {
 	b.mu.Lock()
 	if b.closed || s.gen != gen || b.sessions[s.id] != s {
 		b.mu.Unlock()
 		return
 	}
+	b.wg.Add(1) // under b.mu while not closed: before Close can Wait
+	defer b.wg.Done()
 	will, who := s.will, s.who
 	s.will = nil
 	if end {
@@ -566,7 +584,7 @@ func (b *Broker) publishWill(who ident, will *Publish) {
 		b.log.Printf("mqtt: client %q: will on %q not authorized, discarded", who.id, will.Topic)
 		return
 	}
-	b.publishAll(b.ctx, newMessage(will, who.id)) // Will Delay is not forwarded; expiry counts from now
+	b.publish(newMessage(will, who.id), nil) // Will Delay is not forwarded; expiry counts from now
 }
 
 // disconnect applies a DISCONNECT from the client (§3.14.4): 0x00 discards

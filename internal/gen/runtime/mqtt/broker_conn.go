@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -22,8 +21,8 @@ var writeTimeout = 10 * time.Second
 
 // brokerConn is one network connection after its CONNECT was accepted. The
 // read loop runs on the serve goroutine; one writer goroutine owns all socket
-// writes, and everything else (other connections, Close, dispatcher done
-// callbacks) hands it packets with enqueue, which never blocks.
+// writes, and everything else (other connections, Close, in-process
+// workers) hands it packets with enqueue, which never blocks.
 type brokerConn struct {
 	b       *Broker
 	nc      net.Conn
@@ -32,12 +31,12 @@ type brokerConn struct {
 	user    *User                     // ledger user whose Rules apply, or nil
 	sess    *session                  // set by attach
 	aliases [topicAliasMax + 1]string // inbound Topic Aliases by number (§3.3.2.3.4); read loop only
-	waiting atomic.Int32              // acks waiting for in-process handlers (ackAfter)
 
 	mu        sync.Mutex
-	queue     []Packet // nil entry: close without sending DISCONNECT
-	publishes int      // PUBLISH packets queued and not yet taken by the writer
-	closing   bool     // final packet queued; later packets are discarded
+	queue     []Packet     // nil entry: close without sending DISCONNECT
+	acks      []*ackTicket // QoS > 0 acks in PUBLISH order, waiting to be queued (broker_local.go)
+	publishes int          // PUBLISH packets queued and not yet taken by the writer
+	closing   bool         // final packet queued; later packets are discarded
 	wake      chan struct{}
 	done      chan struct{} // closed when the writer has exited and closed the socket
 }
@@ -200,6 +199,11 @@ func (c *brokerConn) fail(code ReasonCode, err error) {
 func (c *brokerConn) enqueue(p Packet) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.enqueueLocked(p)
+}
+
+// enqueueLocked is enqueue with c.mu held.
+func (c *brokerConn) enqueueLocked(p Packet) bool {
 	if c.closing {
 		return false
 	}

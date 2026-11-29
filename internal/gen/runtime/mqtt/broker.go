@@ -63,13 +63,17 @@ type Broker struct {
 	down     chan struct{}          // closed when Close has finished
 	since    time.Time              // Start time, for $SYS uptime
 
-	ctx    context.Context // cancelled by Close: unblocks dispatcher submits
+	ctx    context.Context // cancelled when Close starts
 	cancel context.CancelFunc
 
-	// In-process side (broker_local.go): one dispatcher for every local
-	// subscription (R13); b.local is their session in b.subs.
-	disp  *dispatcher
-	local *session
+	// In-process side (broker_local.go): one worker pool for every local
+	// subscription (R13), started by Start; b.local is their session in b.subs.
+	local      *session
+	workers    []*localWorker
+	localWG    sync.WaitGroup
+	localStop  chan struct{} // closed by Close: workers finish their queues and exit
+	localBytes atomic.Int64  // queued for workers
+	localOver  atomic.Bool   // QoS 0 local deliveries are being dropped
 
 	received, sent atomic.Int64 // application messages, for $SYS
 
@@ -131,7 +135,10 @@ func NewBroker(cfg BrokerConfig) (*Broker, error) {
 		localSubs: map[string]subscription{},
 	}
 	b.ctx, b.cancel = context.WithCancel(context.Background())
-	b.disp = newDispatcher(runtime.GOMAXPROCS(0), localQueue, b.runLocal, b.log)
+	b.localStop = make(chan struct{})
+	for range runtime.GOMAXPROCS(0) {
+		b.workers = append(b.workers, &localWorker{wake: make(chan struct{}, 1)})
+	}
 	b.local = &session{b: b, filters: map[string]struct{}{}} // ID "": never a network Client ID (an empty one is assigned)
 	return b, nil
 }
@@ -170,6 +177,10 @@ func (b *Broker) Start() error {
 	for _, ln := range b.lns {
 		b.wg.Add(1)
 		go b.accept(ln)
+	}
+	for _, w := range b.workers {
+		b.localWG.Add(1)
+		go b.localWork(w)
 	}
 	b.wg.Add(1)
 	go b.sysLoop()
@@ -215,7 +226,8 @@ func (b *Broker) Close() error {
 	}
 	b.mu.Unlock()
 	b.wg.Wait()
-	b.disp.close()
+	close(b.localStop)
+	b.localWG.Wait()
 	close(b.down)
 	return nil
 }

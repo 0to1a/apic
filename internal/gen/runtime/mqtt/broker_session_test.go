@@ -230,3 +230,29 @@ func TestSession_ResendWithinQuota(t *testing.T) {
 		t.Fatalf("queued message %+v sent with DUP", got)
 	}
 }
+
+func TestSession_ResendSkipsOversized(t *testing.T) {
+	b := startBroker(t, BrokerConfig{})
+	s, _ := joinSession(t, b, "s", true, 60)
+	sub(t, s, Properties{}, SubscribeFilter{Filter: "t", MaximumQoS: 1})
+	p := joinAs(t, b, "p", Properties{})
+	pub(t, p, &Publish{Topic: "t", QoS: 1, Payload: make([]byte, 500)})
+	pub(t, p, &Publish{Topic: "t", QoS: 1, Payload: []byte("small")})
+	recvType[*Publish](t, s) // both never acked
+	recvType[*Publish](t, s)
+	s.Close()
+	waitFor(t, "s to go offline", offline(b, "s"))
+
+	// Reconnecting with a smaller Maximum Packet Size: the large one counts
+	// as delivered [MQTT-3.1.2-24/25], the small one is resent.
+	s = dialBroker(t, b)
+	limit := uint32(100)
+	props := expiryProps(60)
+	props.MaximumPacketSize = &limit
+	if ack := connect(t, s, &Connect{ClientID: "s", Properties: props}); !ack.SessionPresent {
+		t.Fatal("Session Present 0 on resume")
+	}
+	if got := expectPub(t, s, "t", "small"); !got.Dup {
+		t.Fatalf("%+v not resent with DUP", got)
+	}
+}

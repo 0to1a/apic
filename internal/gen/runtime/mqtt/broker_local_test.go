@@ -3,6 +3,8 @@ package mqtt
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -145,12 +147,13 @@ func TestLocal_ReentrantHandler(t *testing.T) {
 	expectLocal(t, got, "other", "o")
 }
 
-// TestLocal_BlockedReaderKeepsAlive pins R8: a publisher whose read loop is
-// blocked on a full in-process queue is not dropped by Keep Alive.
+// TestLocal_BlockedReaderKeepsAlive pins R8/R21: a publisher whose
+// messages wait on a blocked handler keeps being read (its PINGREQs answered),
+// so Keep Alive never drops it; its PUBACK comes only after the handler.
 func TestLocal_BlockedReaderKeepsAlive(t *testing.T) {
 	b := startBroker(t, BrokerConfig{})
 	release, started := make(chan struct{}), make(chan struct{}, 1)
-	b.Subscribe(context.Background(), "busy", 0, func(context.Context, *Message) error {
+	b.Subscribe(context.Background(), "busy", 1, func(context.Context, *Message) error {
 		select {
 		case started <- struct{}{}:
 			<-release
@@ -164,17 +167,146 @@ func TestLocal_BlockedReaderKeepsAlive(t *testing.T) {
 	}
 	send(t, p, &Publish{Topic: "busy"})
 	<-started
-	for range localQueue + 1 { // fills the worker's queue; the last one blocks the read loop
+	for range 200 { // well past any fixed queue size
 		send(t, p, &Publish{Topic: "busy"})
 	}
 	send(t, p, &Publish{Topic: "busy", QoS: 1, PacketID: 9})
-	time.Sleep(2 * time.Second) // > 1.5 × Keep Alive while the reader is blocked
+	for range 4 { // 2s > 1.5 × Keep Alive, all while the handler is blocked
+		time.Sleep(500 * time.Millisecond)
+		send(t, p, &Pingreq{})
+		recvType[*Pingresp](t, p) // not the PUBACK
+	}
 	close(release)
 	if a := recvType[*Puback](t, p); a.PacketID != 9 {
 		t.Fatalf("PUBACK %+v", a)
 	}
-	send(t, p, &Pingreq{})
-	recvType[*Pingresp](t, p)
+}
+
+// TestLocal_HandlerPublishesToOwnTopic: a handler publishing to its own
+// topic (its own worker) while a backlog waits must not deadlock (R21).
+func TestLocal_HandlerPublishesToOwnTopic(t *testing.T) {
+	b := startBroker(t, BrokerConfig{})
+	release, done := make(chan struct{}), make(chan struct{})
+	var n int // handlers of one topic run one at a time
+	b.Subscribe(context.Background(), "loop", 1, func(ctx context.Context, m *Message) error {
+		<-release
+		if n++; n == 300 {
+			close(done)
+		}
+		if string(m.Payload) == "again" {
+			return nil
+		}
+		return b.Publish(ctx, "loop", []byte("again"), 1, false)
+	})
+	for range 150 { // a backlog past any fixed queue size
+		if err := b.Publish(context.Background(), "loop", []byte("first"), 1, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handlers stuck")
+	}
+}
+
+// TestLocal_RetainedBeforeLive: a new local subscription sees the retained
+// value first, then only newer live messages (notes §7.3).
+func TestLocal_RetainedBeforeLive(t *testing.T) {
+	b := startBroker(t, BrokerConfig{})
+	ctx := context.Background()
+	b.Publish(ctx, "r", []byte("0"), 1, true)
+	stop := make(chan struct{})
+	go func() {
+		for i := 1; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				b.Publish(ctx, "r", []byte(fmt.Sprint(i)), 1, true)
+			}
+		}
+	}()
+	defer close(stop)
+	for range 20 {
+		got := make(chan *Message, 20)
+		b.Subscribe(ctx, "r", 1, func(_ context.Context, m *Message) error {
+			select { // keeps only the first 20: the worker must never block
+			case got <- m:
+			default:
+			}
+			return nil
+		})
+		last := -1
+		for k := range 20 {
+			m := <-got
+			v, _ := strconv.Atoi(string(m.Payload))
+			if (k == 0) != m.Retain || v <= last {
+				t.Fatalf("message %d: %q retain=%v after %d", k, m.Payload, m.Retain, last)
+			}
+			last = v
+		}
+	}
+}
+
+// TestLocal_SlowHandlerOnlyDelaysOwnConnection: acks are ordered per
+// connection, not across connections [MQTT-4.6.0-2/3].
+func TestLocal_SlowHandlerOnlyDelaysOwnConnection(t *testing.T) {
+	b := startBroker(t, BrokerConfig{})
+	if len(b.workers) < 2 {
+		t.Skip("needs two workers (GOMAXPROCS ≥ 2)")
+	}
+	fast := "y"
+	for i := 0; dispatchWorker(fast, len(b.workers)) == dispatchWorker("x", len(b.workers)); i++ {
+		fast = fmt.Sprint("y", i)
+	}
+	release := make(chan struct{})
+	defer close(release)
+	ctx := context.Background()
+	b.Subscribe(ctx, "x", 1, func(context.Context, *Message) error { <-release; return nil })
+	h, got := collect()
+	b.Subscribe(ctx, fast, 1, h)
+	slow := joinAs(t, b, "slow", Properties{})
+	send(t, slow, &Publish{Topic: "x", QoS: 1, PacketID: 1})
+	p := joinAs(t, b, "p", Properties{})
+	if code := pub(t, p, &Publish{Topic: fast, QoS: 1, Payload: []byte("f")}); code != Success {
+		t.Fatalf("PUBACK 0x%02X", byte(code))
+	}
+	expectLocal(t, got, fast, "f")
+}
+
+// TestLocal_DropsQoS0OverBudget: over localMaxBytes, QoS 0 local deliveries
+// are dropped while QoS 1 are all kept (R21).
+func TestLocal_DropsQoS0OverBudget(t *testing.T) {
+	localMaxBytes = 1000
+	t.Cleanup(func() { localMaxBytes = 64 << 20 })
+	b := startBroker(t, BrokerConfig{})
+	ctx := context.Background()
+	release := make(chan struct{})
+	var q0, q1 atomic.Int32
+	b.Subscribe(ctx, "d/#", 1, func(_ context.Context, m *Message) error {
+		<-release
+		if m.QoS == 0 {
+			q0.Add(1)
+		} else {
+			q1.Add(1)
+		}
+		return nil
+	})
+	payload := make([]byte, 100)
+	for range 50 {
+		b.Publish(ctx, "d/0", payload, 0, false)
+		b.Publish(ctx, "d/1", payload, 1, false)
+	}
+	close(release)
+	waitFor(t, "the local queue to drain", func() bool { return b.localBytes.Load() == 0 })
+	if n := q1.Load(); n != 50 {
+		t.Fatalf("%d QoS 1 deliveries, want 50", n)
+	}
+	if n := q0.Load(); n == 0 || n >= 50 {
+		t.Fatalf("%d QoS 0 deliveries, want some dropped", n)
+	}
 }
 
 func TestSys_Topics(t *testing.T) {

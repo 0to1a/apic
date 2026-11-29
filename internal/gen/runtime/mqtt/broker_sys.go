@@ -29,7 +29,7 @@ func (b *Broker) sysLoop() {
 			{"messages/received", b.received.Load()},
 			{"messages/sent", b.sent.Load()},
 		} {
-			b.publishAll(b.ctx, &message{topic: "$SYS/broker/" + v.topic, payload: strconv.AppendInt(nil, v.n, 10), retain: true})
+			b.publish(&message{topic: "$SYS/broker/" + v.topic, payload: strconv.AppendInt(nil, v.n, 10), retain: true}, nil)
 		}
 		select {
 		case <-b.ctx.Done():

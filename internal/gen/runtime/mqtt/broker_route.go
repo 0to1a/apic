@@ -71,15 +71,18 @@ func (c *brokerConn) publish(p *Publish) bool {
 	s.mu.Lock()
 	_, dup := s.inbound[p.PacketID]
 	dup = dup && p.QoS == 2
-	full := len(s.inbound) >= brokerReceiveMax
+	full := len(s.inbound)
 	s.mu.Unlock()
-	if p.QoS > 0 && !dup && full {
+	full += c.waitingPubacks()
+	if p.QoS > 0 && !dup && full >= brokerReceiveMax {
 		c.fail(ReceiveMaximumExceeded, errors.New("more unacknowledged QoS > 0 PUBLISHes than our Receive Maximum"))
 		return false
 	}
 	code := Success
-	var m *message
-	var local []localTarget
+	var t *ackTicket
+	if p.QoS > 0 {
+		t = &ackTicket{c: c, hold: 1}
+	}
 	switch {
 	case dup: // resent before PUBREL: ack again, don't route again [MQTT-4.3.3-10]
 	case strings.HasPrefix(p.Topic, "$"):
@@ -87,11 +90,8 @@ func (c *brokerConn) publish(p *Publish) bool {
 	case !c.allowed(p.Topic, true):
 		code = NotAuthorized
 	default:
-		m = newMessage(p, c.id)
-		var n int
-		n, local = c.b.publish(m)
 		c.b.received.Add(1)
-		if n == 0 {
+		if c.b.publish(newMessage(p, c.id), t) == 0 {
 			code = NoMatchingSubscribers
 		}
 	}
@@ -109,7 +109,9 @@ func (c *brokerConn) publish(p *Publish) bool {
 		}
 		ack = &Pubrec{PacketID: p.PacketID, ReasonCode: code} // [MQTT-4.3.3-8]
 	}
-	c.ackAfter(p.Topic, m, local, ack) // after the in-process handlers (R5)
+	if t != nil {
+		c.queueAck(t, ack) // sent after the in-process handlers return (R5)
+	}
 	return true
 }
 
@@ -131,17 +133,19 @@ func newMessage(p *Publish, from string) *message {
 	return m
 }
 
-// publish routes m to every matching network subscription and returns how
-// many sessions it was given to (a session refusing it on the read re-check
-// still counts; the in-process subscriptions count as one) and the in-process
-// handlers it matched, which the caller submits to the dispatcher with no lock
-// held (see deliverLocal). Matching, merging and the shared-member order are decided under
-// routeMu, and non-shared deliveries are appended to their sessions' inboxes
-// there, which fixes their order: each publisher's in sequence
-// [MQTT-4.6.0-5], retained-on-subscribe before later live ones (notes §7.3).
-// The read ACL check and delivery run after routeMu is released, so no user
-// callback runs under a broker lock and nothing blocks on a client.
-func (b *Broker) publish(m *message) (n int, local []localTarget) {
+// publish routes m to every matching subscription and returns how many
+// sessions it was given to (a session refusing it on the read re-check still
+// counts; the in-process subscriptions count as one). ack, if not nil, is the
+// publisher's ack, held until the in-process handlers return.
+// Matching, merging and the shared-member order are decided under routeMu,
+// and non-shared deliveries are appended to their sessions' inboxes and to
+// the in-process queue there, which fixes their order: each publisher's in
+// sequence [MQTT-4.6.0-5], retained-on-subscribe before later live ones
+// (notes §7.3). The read ACL check and network delivery run after routeMu is
+// released, so no user callback runs under a broker lock and nothing blocks
+// on a client or a handler (R21).
+func (b *Broker) publish(m *message, ack *ackTicket) (n int) {
+	var local []localTarget
 	b.routeMu.Lock()
 	if m.retain {
 		if len(m.payload) == 0 {
@@ -177,6 +181,10 @@ func (b *Broker) publish(m *message) (n int, local []localTarget) {
 	for s, d := range merged {
 		s.push(*d)
 	}
+	dropping := false
+	if local != nil {
+		dropping = b.postLocal(m, false, local, ack)
+	}
 	// Shared groups: members in round-robin order from this message's turn.
 	groups := make([][]subscription, len(match.shared))
 	for i, g := range match.shared {
@@ -187,6 +195,7 @@ func (b *Broker) publish(m *message) (n int, local []localTarget) {
 		sg.next++
 	}
 	b.routeMu.Unlock()
+	b.logLocalDrop(dropping)
 
 	for s := range merged {
 		s.drain()
@@ -204,7 +213,7 @@ func (b *Broker) publish(m *message) (n int, local []localTarget) {
 			}
 		}
 	}
-	return n, local
+	return n
 }
 
 // delivery is m as this subscription receives it; retain is the RETAIN flag
