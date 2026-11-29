@@ -5,7 +5,9 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -512,8 +514,9 @@ func TestClient_KeepAlive(t *testing.T) {
 	f.accept(t, &Connack{})
 }
 
-// R8: a reader blocked on a full dispatcher keeps the connection: PINGREQs
-// still go out and no read deadline fires while it is blocked.
+// R8: a full dispatcher keeps the connection: the reader drops the QoS 0
+// overflow instead of blocking, PINGREQs still go out and no read deadline
+// fires.
 func TestClient_KeepAliveWhileBlocked(t *testing.T) {
 	f := newClientFake(t)
 	c, nc, _ := f.dial(t, ClientConfig{}, &Connack{Properties: Properties{ServerKeepAlive: ptrTo[uint16](1)}})
@@ -522,7 +525,7 @@ func TestClient_KeepAliveWhileBlocked(t *testing.T) {
 	unblock := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(unblock)
 	f.subscribe(t, c, nc, "t", 1, func(context.Context, *Message) error { <-release; return nil })
-	for range clientQueue + 6 { // one topic, one worker: the reader ends up blocked
+	for range clientQueue + 6 { // one topic, one worker: the queue overflows
 		send(t, nc, &Publish{Topic: "t"})
 	}
 	for range 2 {
@@ -642,5 +645,93 @@ func TestDial_FailsFast(t *testing.T) {
 	var re *ReasonError
 	if !errors.As(err, &re) || re.Code != BadUserNameOrPassword {
 		t.Fatalf("Dial with a bad password: %v", err)
+	}
+}
+
+// Final review #1: a Handler that publishes at QoS 1 needs the read loop for
+// its PUBACK, so a QoS 0 burst on its topic must never block the read loop:
+// the overflow is dropped (logged once) and the client keeps going.
+func TestClient_HandlerPublishesDuringBurst(t *testing.T) {
+	ctx := clientTestCtx(t)
+	b := startBroker(t, BrokerConfig{})
+	l := &countLogger{t: t}
+	c := clientTestDial(t, ClientConfig{URL: clientBrokerURL(b), Logger: l})
+	var handled atomic.Int64
+	probed := make(chan struct{}, 1)
+	if err := c.Subscribe(ctx, "t/#", 0, func(ctx context.Context, m *Message) error {
+		if err := c.Publish(ctx, "out", m.Payload, 1, false); err != nil {
+			return err
+		}
+		handled.Add(1)
+		if string(m.Payload) == "probe" {
+			select {
+			case probed <- struct{}{}:
+			default:
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 100 {
+		b.Publish(ctx, "t/a", []byte(strconv.Itoa(i)), 0, false)
+	}
+	// No stall: a later message on the same topic is still handled.
+	deadline := time.After(5 * time.Second)
+	for done := false; !done; {
+		b.Publish(ctx, "t/a", []byte("probe"), 0, false)
+		select {
+		case <-probed:
+			done = true
+		case <-time.After(50 * time.Millisecond):
+		case <-deadline:
+			t.Fatalf("stalled: %d/100 handled", handled.Load())
+		}
+	}
+	if n := l.n.Load(); n > 1 {
+		t.Fatalf("drop logged %d times, want at most once", n)
+	}
+	t.Logf("handled %d of the burst, drop logged %d times", handled.Load(), l.n.Load())
+
+	// At QoS 1 nothing is dropped: Receive Maximum bounds what is queued.
+	got := make(chan struct{}, 200)
+	if err := c.Subscribe(ctx, "q/#", 1, func(ctx context.Context, m *Message) error {
+		if err := c.Publish(ctx, "out", m.Payload, 1, false); err != nil {
+			return err
+		}
+		got <- struct{}{}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 150 {
+		if err := b.Publish(ctx, "q/a", []byte(strconv.Itoa(i)), 1, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 150 {
+		select {
+		case <-got:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("QoS 1: stalled after %d/150", i)
+		}
+	}
+}
+
+// A server overrunning our Receive Maximum (beyond the dispatcher's reserved
+// room) gets DISCONNECT 0x93 instead of blocking the reader or growing the
+// queue.
+func TestClient_ReceiveMaximumExceeded(t *testing.T) {
+	f := newClientFake(t)
+	c, nc, _ := f.dial(t, ClientConfig{}, &Connack{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	f.subscribe(t, c, nc, "t", 1, func(context.Context, *Message) error { <-release; return nil })
+	for i := range 2*clientQueue + 2 { // one in the Handler, 2*clientQueue queued, one too many
+		send(t, nc, &Publish{Topic: "t", QoS: 1, PacketID: uint16(i + 1)})
+	}
+	if d := recvType[*Disconnect](t, nc); d.ReasonCode != ReceiveMaximumExceeded {
+		t.Fatalf("DISCONNECT 0x%02X, want 0x93", byte(d.ReasonCode))
 	}
 }

@@ -431,15 +431,21 @@ func (c *Client) received(cc *clientConn, p *Publish) bool {
 			}
 		}
 	}
-	if err := c.d.submit(cc.ctx, m, done); err != nil {
-		if in != nil {
-			c.mu.Lock()
-			if c.inbound[id] == in {
-				delete(c.inbound, id) // unhandled: let the resend run it
-			}
-			c.mu.Unlock()
+	// submit never blocks: a Handler may be waiting in Publish for an ack
+	// only this loop can read. A full queue drops QoS 0 (logged); QoS > 0 has
+	// reserved room for our Receive Maximum, so overrunning it means the server
+	// sent more than that, or the queue still holds a lost connection's messages.
+	err := c.d.submit(cc.ctx, m, done)
+	if err != nil && in != nil {
+		c.mu.Lock()
+		if c.inbound[id] == in {
+			delete(c.inbound, id) // unhandled: let the resend run it
 		}
-		return errors.Is(err, errDispatcherClosed) // closing: unacked, keep reading until DISCONNECT
+		c.mu.Unlock()
 	}
-	return true
+	if errors.Is(err, errDispatcherFull) && p.QoS > 0 {
+		cc.fail(ReceiveMaximumExceeded, errors.New("more unacknowledged QoS > 0 PUBLISHes than our Receive Maximum"))
+		return false // unacked: the server resends it
+	}
+	return true // closing (errDispatcherClosed): unacked, keep reading until DISCONNECT
 }

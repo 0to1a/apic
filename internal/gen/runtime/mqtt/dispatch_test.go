@@ -163,76 +163,92 @@ func TestDispatch_DoneInSubmissionOrder(t *testing.T) {
 	}
 }
 
-func TestDispatch_BlocksWhenFull(t *testing.T) {
-	release := make(chan struct{})
-	started := make(chan struct{}, 10)
-	h := func(ctx context.Context, m *Message) error {
-		started <- struct{}{}
-		<-release
+// submitNow runs submit and fails the test if it blocks: the client's read
+// loop calls it and must never wait (final review #1).
+func submitNow(t *testing.T, d *dispatcher, m *Message, done func()) error {
+	t.Helper()
+	res := make(chan error, 1)
+	go func() { res <- d.submit(context.Background(), m, done) }()
+	select {
+	case err := <-res:
+		return err
+	case <-time.After(time.Second):
+		t.Fatal("submit blocked")
 		return nil
 	}
-	d := newDispatcher(1, 1, h, &dispatchTestLog{})
-	ctx := context.Background()
-	if err := d.submit(ctx, &Message{Topic: "a"}, nil); err != nil {
-		t.Fatal(err)
-	}
-	<-started // message 1 left the queue and is in the handler
-	if err := d.submit(ctx, &Message{Topic: "a"}, nil); err != nil {
-		t.Fatal(err)
-	}
-	third := make(chan error, 1)
-	go func() { third <- d.submit(ctx, &Message{Topic: "a"}, nil) }()
-	select {
-	case err := <-third:
-		t.Fatalf("third submit returned early: %v", err)
-	case <-time.After(50 * time.Millisecond):
-	}
-	release <- struct{}{} // finish message 1; message 2 starts, freeing the queue slot
-	select {
-	case err := <-third:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("third submit still blocked after handler released")
-	}
-	close(release)
-	d.close()
 }
 
-func TestDispatch_SubmitCancelled(t *testing.T) {
-	release := make(chan struct{})
-	started := make(chan struct{}, 10)
+func (l *dispatchTestLog) count(sub string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, s := range l.lines {
+		if strings.Contains(s, sub) {
+			n++
+		}
+	}
+	return n
+}
+
+// A full worker drops untracked (QoS 0) messages without blocking, logging
+// once per episode, while tracked (QoS > 0) ones still get the reserved room.
+func TestDispatch_FullDropsUntrackedNeverBlocks(t *testing.T) {
+	step, stop := make(chan struct{}), make(chan struct{})
+	started := make(chan struct{}, 100)
 	h := func(ctx context.Context, m *Message) error {
 		started <- struct{}{}
-		<-release
+		select {
+		case <-step:
+		case <-stop:
+		}
 		return nil
 	}
-	d := newDispatcher(1, 1, h, &dispatchTestLog{})
+	log := &dispatchTestLog{}
+	d := newDispatcher(1, 2, h, log)
 	var order dispatchDoneOrder
-	bg := context.Background()
-	if err := d.submit(bg, &Message{Topic: "a"}, order.done(1)); err != nil {
+	if err := submitNow(t, d, &Message{Topic: "a"}, order.done(1)); err != nil {
 		t.Fatal(err)
 	}
+	<-started // in the Handler; the queue is empty
+	for range 2 {
+		if err := submitNow(t, d, &Message{Topic: "a"}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 { // the queue holds 2 untracked: these are dropped
+		if err := submitNow(t, d, &Message{Topic: "a"}, nil); err == nil {
+			t.Fatal("untracked submit to a full queue accepted")
+		}
+	}
+	for i := 2; i <= 3; i++ { // tracked ones use the reserved room
+		if err := submitNow(t, d, &Message{Topic: "a"}, order.done(i)); err != nil {
+			t.Fatalf("tracked submit %d: %v", i, err)
+		}
+	}
+	if err := submitNow(t, d, &Message{Topic: "a"}, order.done(4)); err == nil {
+		t.Fatal("tracked submit beyond the reserved room accepted")
+	}
+	if n := log.count("dropping"); n != 1 {
+		t.Fatalf("drop logged %d times, want once: %q", n, log.lines)
+	}
+	for range 5 { // run all five: the queue is empty again
+		step <- struct{}{}
+	}
+	for range 4 {
+		<-started
+	}
+	submitNow(t, d, &Message{Topic: "b"}, nil)
 	<-started
-	if err := d.submit(bg, &Message{Topic: "a"}, order.done(2)); err != nil {
-		t.Fatal(err)
+	for range 4 { // two queued, two dropped: a new episode is logged again
+		submitNow(t, d, &Message{Topic: "b"}, nil)
 	}
-	ctx, cancel := context.WithCancel(bg)
-	res := make(chan error, 1)
-	go func() { res <- d.submit(ctx, &Message{Topic: "a"}, order.done(3)) }()
-	time.Sleep(20 * time.Millisecond)
-	cancel()
-	if err := <-res; !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled submit = %v, want context.Canceled", err)
-	}
-	close(release)
-	if err := d.submit(bg, &Message{Topic: "a"}, order.done(4)); err != nil {
-		t.Fatal(err)
-	}
+	close(stop)
 	d.close()
-	if ids := order.get(); fmt.Sprint(ids) != "[1 2 4]" {
-		t.Fatalf("done order = %v, want [1 2 4]", ids)
+	if n := log.count("dropping"); n != 2 {
+		t.Fatalf("drop logged %d times, want twice: %q", n, log.lines)
+	}
+	if ids := order.get(); fmt.Sprint(ids) != "[1 2 3]" {
+		t.Fatalf("done order = %v, want [1 2 3]", ids)
 	}
 }
 

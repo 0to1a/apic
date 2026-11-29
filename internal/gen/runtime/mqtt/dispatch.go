@@ -8,9 +8,13 @@ import (
 	"io"
 	"log"
 	"sync"
+	"sync/atomic"
 )
 
-var errDispatcherClosed = errors.New("mqtt: dispatcher closed")
+var (
+	errDispatcherClosed = errors.New("mqtt: dispatcher closed")
+	errDispatcherFull   = errors.New("mqtt: dispatcher queue full")
+)
 
 // dispatcher runs a Handler on a fixed pool of workers. Each message goes to
 // the worker chosen by the FNV-1a hash of its concrete topic, so messages on
@@ -22,12 +26,19 @@ var errDispatcherClosed = errors.New("mqtt: dispatcher closed")
 // returned, so acks leave in receipt order [MQTT-4.6.0-2/3]. Messages
 // submitted with a nil done are not tracked and do not hold back later dones.
 // done callbacks run one at a time, usually on a worker goroutine (or on a
-// submitter whose submit was cancelled), and must not call back into the
+// submitter whose submit was refused), and must not call back into the
 // dispatcher.
+//
+// submit never blocks (the client's read loop calls it, and a Handler may be
+// waiting for an ack only that loop can read). Each worker's queue holds
+// queue untracked messages; the same room again is reserved for tracked ones
+// (QoS > 0, bounded by our Receive Maximum), which untracked ones can't use.
 type dispatcher struct {
 	h      Handler
 	log    Logger
+	queue  int // untracked messages a worker's queue admits
 	queues []chan dispatchJob
+	over   []atomic.Bool  // per worker: untracked messages are being dropped
 	wg     sync.WaitGroup // workers
 
 	mu      sync.Mutex
@@ -51,17 +62,19 @@ type dispatchTicket struct {
 }
 
 // newDispatcher starts workers goroutines (at least one), each with a queue of
-// queue messages (a negative queue counts as 0). A nil log uses log.Default().
-// A Handler panic is recovered and logged like a returned error.
+// queue untracked messages plus as many tracked ones (a negative queue counts
+// as 0). A nil log uses log.Default(). A Handler panic is recovered and
+// logged like a returned error.
 func newDispatcher(workers, queue int, h Handler, l Logger) *dispatcher {
 	if l == nil {
 		l = log.Default()
 	}
-	d := &dispatcher{h: h, log: l, queues: make([]chan dispatchJob, max(workers, 1))}
+	n := max(workers, 1)
+	d := &dispatcher{h: h, log: l, queue: max(queue, 0), queues: make([]chan dispatchJob, n), over: make([]atomic.Bool, n)}
 	for i := range d.queues {
-		d.queues[i] = make(chan dispatchJob, max(queue, 0))
+		d.queues[i] = make(chan dispatchJob, max(2*d.queue, 1))
 		d.wg.Add(1)
-		go d.work(d.queues[i])
+		go d.work(i)
 	}
 	return d
 }
@@ -73,12 +86,13 @@ func dispatchWorker(topic string, workers int) int {
 	return int(h.Sum32() % uint32(workers))
 }
 
-// submit queues m for its topic's worker, blocking while that worker's queue
-// is full. It returns ctx.Err() if ctx ends while blocked, and
-// errDispatcherClosed after close; done is then never called. Otherwise done
-// (which may be nil) is called once after the Handler returns, in submission
-// order. The Handler receives ctx's values but not its cancellation, because
-// the message outlives the submit call.
+// submit queues m for its topic's worker without blocking. A message with a
+// nil done is untracked: with the worker's untracked room used up it is
+// dropped (logged once per episode). It returns errDispatcherFull when m does
+// not fit and errDispatcherClosed after close; done is then never called.
+// Otherwise done (which may be nil) is called once after the Handler returns,
+// in submission order. The Handler receives ctx's values but not its
+// cancellation, because the message outlives the submit call.
 func (d *dispatcher) submit(ctx context.Context, m *Message, done func()) error {
 	d.mu.Lock()
 	if d.closed {
@@ -94,12 +108,20 @@ func (d *dispatcher) submit(ctx context.Context, m *Message, done func()) error 
 	d.mu.Unlock()
 	defer d.sending.Done()
 
-	select {
-	case d.queues[dispatchWorker(m.Topic, len(d.queues))] <- dispatchJob{context.WithoutCancel(ctx), m, t}:
+	w := dispatchWorker(m.Topic, len(d.queues))
+	q := d.queues[w]
+	if t == nil && len(q) >= d.queue {
+		if d.over[w].CompareAndSwap(false, true) {
+			d.log.Printf("mqtt: handler queue full, dropping QoS 0 messages (topic %q)", m.Topic)
+		}
+		return errDispatcherFull
+	}
+	select { // full only when tracked messages overrun the reserved room
+	case q <- dispatchJob{context.WithoutCancel(ctx), m, t}:
 		return nil
-	case <-ctx.Done():
+	default:
 		d.finish(t, false)
-		return ctx.Err()
+		return errDispatcherFull
 	}
 }
 
@@ -119,9 +141,13 @@ func (d *dispatcher) close() {
 	})
 }
 
-func (d *dispatcher) work(q chan dispatchJob) {
+func (d *dispatcher) work(w int) {
 	defer d.wg.Done()
+	q := d.queues[w]
 	for j := range q {
+		if len(q) <= d.queue/2 {
+			d.over[w].Store(false) // well below the limit again: the next drop starts a new episode
+		}
 		if err := d.handle(j); err != nil {
 			d.log.Printf("mqtt: handler for topic %q: %v", j.m.Topic, err)
 		}

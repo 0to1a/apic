@@ -61,9 +61,9 @@ var errClientConnLost = errors.New("mqtt: connection lost")
 var _ Conn = (*Client)(nil)
 
 const (
-	clientQueue      = 64      // dispatcher queue per worker
-	clientReceiveMax = 64      // ≤ dispatcher capacity, so QoS > 0 PUBLISHes never block the reader (R8)
-	clientMaxPacket  = 1 << 20 // our Maximum Packet Size, as the broker's default
+	clientQueue      = 64          // dispatcher queue per worker
+	clientReceiveMax = clientQueue // the dispatcher's room reserved for QoS > 0 PUBLISHes (R8, final review #1)
+	clientMaxPacket  = 1 << 20     // our Maximum Packet Size, as the broker's default
 )
 
 var (
