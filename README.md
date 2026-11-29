@@ -63,7 +63,9 @@ lines of YAML instead of a few files of plumbing.
 
 `apic generate` writes six runtime files (`bind.go`, `codes.go`, `envelope.go`,
 `options.go`, `status.go`, `stream.go`) into the output package alongside `types.go`,
-`service.go`, `middleware.go`, `routes.go`, and `crons.go`. The generated package is
+`service.go`, `middleware.go`, `routes.go`, `crons.go`, and `mqtt.go`. A contract
+with an `mqtt:` block also gets a `mqtt/` subpackage (`gen/mqtt/`: an MQTT 5
+broker and client, see **MQTT** under the contract reference). The generated package is
 self-contained — it imports only the standard library, never `apic` itself —
 so handlers call `gen.Error` / `gen.Errorf` and reference codes like
 `gen.NotFound` directly:
@@ -96,6 +98,7 @@ Top-level keys in `apic.yaml`:
 | `ts` | no | Path to a single generated TypeScript client file (e.g. `web/src/lib/gen/api.ts`). CLI-only; omit to skip TS generation entirely — no default. |
 | `middlewares` | no | Named middlewares routes can `use`/`skip`. |
 | `crons` | no | Periodic jobs, run in-process by the generated `RunCrons`. |
+| `mqtt` | no | MQTT topics to subscribe to and publish, run by the generated `OpenMQTT` / `RunMQTT` against an embedded or external MQTT 5 broker. |
 | `types` | no | Named, reusable field sets. |
 | `groups` | yes | Route groups, each with a path `prefix` and its own `routes`. |
 
@@ -242,6 +245,165 @@ for await (const post of client.getPostsByIDEvents({ id: "42" }, { signal: ac.si
 
 It uses `fetch` rather than `EventSource`, so `headers` (auth) work and any
 HTTP method can stream.
+
+**MQTT:**
+
+```yaml
+mqtt:
+  subscribe:
+    - devices/{id}/telemetry:
+        payload: Telemetry
+        qos: 1
+    - devices/{id}/status:
+        payload:
+          online: bool!
+        name: DeviceStatus
+  publish:
+    - devices/{id}/command:
+        payload:
+          cmd: str!
+          args: "[]str"
+        qos: 1
+```
+
+`subscribe:` and `publish:` are both optional lists with the same shape as
+`routes:`/`crons:`: each entry is a topic followed by its keys.
+
+| Key | Applies to | Meaning |
+|---|---|---|
+| `payload` | both | Required. A fields block (may use `extends:`) or a bare type name. Encoded as JSON. |
+| `qos` | both | `0`, `1` or `2`. Default `0`. |
+| `retain` | publish | Publish as a retained message. Default `false`. |
+| `name` | both | Overrides the base name (default: the topic named like a route path, `devices/{id}/command` → `DevicesByIDCommand`). |
+
+A `{param}` must be a whole topic level. It is subscribed as the `+` wildcard
+and bound as a required string field, like an HTTP path parameter. Literal `+`
+and `#` are not allowed in a contract topic, and topics starting with `$` are
+rejected (`$SYS`, `$share` are reserved). Two topics in the same list that only
+differ in parameter names (`a/{x}` and `a/{y}`) are the same broker filter, so
+they are rejected: merge them into one entry.
+
+Each topic gets a message struct, `<Base>Message` (`DevicesByIDTelemetryMessage`),
+holding the topic parameters (`ID`) and the payload fields. A subscribed topic
+becomes a method on the same `Service` interface as your routes and crons (and
+`apic generate --stubs` scaffolds it):
+
+```go
+func (s *svc) DevicesByIDTelemetry(ctx context.Context, msg *gen.DevicesByIDTelemetryMessage) error {
+	return s.store.SaveTemp(ctx, msg.ID, msg.Temp)
+}
+```
+
+A published topic becomes a method on `*gen.MQTT`, `Publish<Base>`:
+
+```go
+err := m.PublishDevicesByIDCommand(ctx, &gen.DevicesByIDCommandMessage{ID: "42", Cmd: "reboot"})
+```
+
+It fills the topic from the message (an empty parameter or one containing `/`,
+`+` or `#` fails with `InvalidArgument`) and returns at QoS 0 once the packet is
+written, and at QoS ≥1 once the external broker has acknowledged it (embedded
+mode: once the broker has routed it). While an external
+connection is down it waits for the reconnect until `ctx` ends; nothing is
+queued silently.
+
+`gen/mqtt.go` also has:
+
+| Name | What it is |
+|---|---|
+| `MQTTConfig` | Mode and settings, see below. |
+| `OpenMQTT(ctx, cfg, opts...)` | Starts the embedded broker or connects to the external one. Errors go to the `gen.WithLogger` logger. |
+| `RunMQTT(ctx, m, svc, opts...)` | Subscribes `svc` to every `subscribe:` topic and blocks until `ctx` is done. Call it once per `*MQTT`. |
+| `(*MQTT).Close()` | Stops the embedded broker (saving `DataDir`) or disconnects from the external one. |
+| `MQTTUser`, `MQTTACLRule` | Static user ledger for the embedded broker: `{Username, Password, Rules: []MQTTACLRule{{Filter, Read, Write}}}`; no rules = all topics. |
+| `MQTTWill` | The app's will message in external mode: `{Topic, Payload, QoS, Retain, Delay}`. |
+
+`MQTTConfig.URL` picks the mode: `""` runs an embedded broker inside the app,
+anything else (`tcp://`, `mqtt://`, `tls://`, `mqtts://`) connects to an
+external broker as a client.
+
+| Field | Mode | Meaning |
+|---|---|---|
+| `Listen` | embedded | TCP listen address. Default `127.0.0.1:1883`; `""` with `Unix` set = unix socket only. |
+| `Unix` | embedded | Unix socket path, optional. |
+| `TLS` | both | Listener TLS (embedded) or connection TLS (external). |
+| `Auth` | embedded | `func(clientID, username string, password []byte) bool`. |
+| `ACL` | embedded | `func(clientID, username, topic string, write bool) bool`, checked on top of any `Users` rules; nil = no extra check. |
+| `Users` | embedded | `[]MQTTUser`, an alternative to `Auth`/`ACL`. |
+| `AllowAll` | embedded | Required to listen on a non-loopback address without `Auth` or `Users`. |
+| `DataDir` | embedded | `""` = in memory; set = persist sessions and retained messages. |
+| `ClientID`, `Username`, `Password` | external | `ClientID` `""` = `<service>-<8 hex>` with a clean start. |
+| `SessionExpiry` | external | `0` = clean start. With a fixed `ClientID`, a persistent session: the broker queues QoS ≥1 messages while the app restarts. Ignored when `ClientID` is `""`. Give each replica its own `ClientID`. |
+| `Will` | external | `*MQTTWill`, optional. |
+
+Switching between the modes is one environment variable:
+
+```go
+m, err := gen.OpenMQTT(ctx, gen.MQTTConfig{URL: os.Getenv("MQTT_URL")}, gen.WithLogger(logger))
+if err != nil {
+	log.Fatal(err)
+}
+defer m.Close()
+go gen.RunMQTT(ctx, m, svc)
+```
+
+With `MQTT_URL` unset the app is the broker and devices connect to it; with
+`MQTT_URL=tcp://mosquitto:1883` it is a client of that broker. In embedded mode
+the app's own handlers run in-process (no socket), and other clients (devices,
+other services) connect through the listener.
+
+Delivery:
+- A payload that is not valid JSON or misses a required field, or a handler
+  that returns an error, is logged and the message is dropped. It is still
+  acknowledged, so one bad message never blocks its topic.
+- At QoS ≥1 the ack is sent after the handler returns: at-least-once to your
+  `Service`. A message can arrive twice (also at QoS 2, after an embedded
+  broker crash, see `DataDir` below), so make handlers idempotent.
+- Messages on one concrete topic (`devices/42/telemetry`) are handled in order;
+  different topics run in parallel on a fixed worker pool.
+- **Every replica receives every message**, like crons. `RunMQTT` does not use
+  shared subscriptions, so with several replicas behind one external broker,
+  each one handles each message. Deduplicate in the handler if that matters.
+  (Several embedded replicas are separate brokers, not a cluster: scale out with
+  an external broker.)
+- Cancelling `RunMQTT`'s `ctx` makes it return but does not unsubscribe:
+  subscriptions and handlers stay active until `Close`.
+- An external connection reconnects with backoff and resubscribes on its own.
+
+**MQTT 5 only.** The broker and the client speak MQTT 5 and nothing else. The
+embedded broker refuses MQTT 3.1/3.1.1 clients ("unacceptable protocol
+version"), so a device library that only does 3.1.1, such as Arduino's
+PubSubClient, can't connect; ESP-IDF `esp-mqtt`, MQTT.js, Paho and Mosquitto
+all support 5. An external broker must support MQTT 5: Mosquitto ≥1.6, EMQX,
+HiveMQ, AWS IoT Core and Azure Event Grid do, Azure IoT Hub does not. There is
+no WebSocket listener (browsers can't connect to the embedded broker directly),
+no MQTT 5 enhanced authentication (`AUTH`), and no TypeScript output for MQTT.
+
+Embedded security defaults:
+- Listens on `127.0.0.1:1883` unless `Listen` says otherwise.
+- `OpenMQTT` refuses a non-loopback `Listen` without `Auth` or `Users` unless
+  `AllowAll: true`.
+- Packets are limited to 1 MiB, clients to 10,000, and each client's outbound
+  queue to 1,000 messages.
+
+With `DataDir`, sessions, subscriptions, in-flight QoS ≥1 messages and retained
+messages are saved as JSON snapshots (atomic write + rename), at most once per
+second. A crash can lose the last second of changes; a graceful `Close` saves
+everything. An inbound QoS 2 message is recorded as received only after its
+in-process handlers return, so after a crash (not a graceful `Close`) a copy
+resent by its publisher can reach the app's handler again: delivery to your
+`Service` is at-least-once across crashes, even at QoS 2.
+
+`gen/mqtt/` belongs to apic: it is about 5,000 lines of generated, stdlib-only
+Go, and `apic generate` deletes its generated files (and the directory, if
+nothing else is in it) when you remove the `mqtt:` block; `apic diff` checks it
+too. Because `gen/mqtt.go` imports `<module>/gen/mqtt`, a contract with `mqtt:`
+must live inside a Go module (`go.mod`). The MQTT code is a clean-room
+implementation written from the OASIS MQTT 5.0 specification.
+
+After upgrading apic, run `apic generate`: `gen/mqtt.go` and `gen/bind.go` change
+(contracts without `mqtt:` get a `mqtt.go` that holds only the package clause),
+and `apic diff` reports the drift until you do.
 
 See `internal/gen/testdata/example.yaml` for a complete contract, and
 `docs/superpowers/specs/2026-09-10-apic-parser-generator-design.md` for the
