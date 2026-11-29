@@ -101,7 +101,12 @@ func TestDispatch_OrderPerTopic(t *testing.T) {
 	}
 	for i := 0; i < total; i++ {
 		m := &Message{Topic: topicName(i), Payload: []byte(fmt.Sprint(i))}
-		if err := d.submit(context.Background(), m, order.done(i)); err != nil {
+		err := d.submit(context.Background(), m, order.done(i))
+		for errors.Is(err, errDispatcherFull) { // like a server waiting for acks under our Receive Maximum
+			time.Sleep(time.Millisecond)
+			err = d.submit(context.Background(), m, order.done(i))
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 	}
