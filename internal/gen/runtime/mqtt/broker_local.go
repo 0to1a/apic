@@ -40,6 +40,18 @@ type localWorker struct {
 	wake chan struct{} // 1-buffered
 }
 
+// enter counts an application call in b.wg unless the broker is closed, so
+// Close saves DataDir only once the call has finished.
+func (b *Broker) enter() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return false
+	}
+	b.wg.Add(1)
+	return true
+}
+
 // Publish routes a message from the application to network and in-process
 // subscribers. It is not subject to ACL and may publish under $SYS. It never
 // blocks on subscribers; with QoS ≥ 1 it returns once the broker has routed
@@ -48,9 +60,10 @@ func (b *Broker) Publish(_ context.Context, topic string, payload []byte, qos by
 	if !validTopicName(topic) || qos > 2 {
 		return fmt.Errorf("mqtt: publish: invalid topic %q or QoS %d", topic, qos)
 	}
-	if b.ctx.Err() != nil {
+	if !b.enter() {
 		return errBrokerClosed
 	}
+	defer b.wg.Done()
 	// The payload is kept (retained, queued for sessions): don't share the caller's buffer.
 	b.publish(&message{topic: topic, payload: bytes.Clone(payload), qos: qos, retain: retain}, nil)
 	return nil
@@ -67,9 +80,10 @@ func (b *Broker) Subscribe(_ context.Context, filter string, qos byte, h Handler
 	if _, _, shared := splitShare(filter); shared || !validTopicFilter(filter) || qos > 2 || h == nil {
 		return fmt.Errorf("mqtt: subscribe: invalid filter %q, QoS %d or nil handler", filter, qos)
 	}
-	if b.ctx.Err() != nil {
+	if !b.enter() {
 		return errBrokerClosed
 	}
+	defer b.wg.Done()
 	t := []localTarget{{h, qos}}
 	b.routeMu.Lock()
 	sub := b.localSubs[filter]
@@ -209,6 +223,20 @@ func (t *ackTicket) release() {
 	defer t.c.mu.Unlock()
 	t.hold--
 	t.c.flushAcksLocked()
+}
+
+// settled reports whether every in-process handler t waits for has returned
+// (nil: a restored id, settled). Its id is stored in DataDir only then: a
+// crash before that must not leave a stored id without the handler having
+// seen the message (R30). Called with the session's mu held, which orders it
+// after the routing that added holds without c.mu.
+func (t *ackTicket) settled() bool {
+	if t == nil {
+		return true
+	}
+	t.c.mu.Lock()
+	defer t.c.mu.Unlock()
+	return t.hold == 0
 }
 
 // flushAcksLocked sends the acks at the head of the FIFO that nothing holds.

@@ -40,6 +40,7 @@ type bucketFile[T any] struct {
 
 type storedSession struct {
 	ID       string
+	Stamp    uint64 // the session's incarnation; its queue must carry the same
 	Username string `json:",omitempty"` // ACL identity; the ledger user is looked up again on load
 	Expiry   uint32 // Session Expiry Interval, seconds
 	// When the session went offline: its connection ended, or the snapshot was
@@ -58,6 +59,7 @@ type storedSub struct {
 // storedQueue is one session's message state.
 type storedQueue struct {
 	ID       string
+	Stamp    uint64 // as in storedSession: a queue of an earlier session with this ID is skipped
 	Seq      uint64 // last send sequence number
 	LastID   uint16 // last packet id assigned
 	Inflight []storedFlight
@@ -173,7 +175,7 @@ func (b *Broker) save(force bool) error {
 		if !state {
 			break // only the retained bucket is dirty
 		}
-		ss := storedSession{ID: s.id, Expiry: s.expiry, Offline: s.offline}
+		ss := storedSession{ID: s.id, Stamp: s.stamp, Expiry: s.expiry, Offline: s.offline}
 		if s.will != nil {
 			w := storePub(s.will)
 			ss.Will = &w
@@ -181,7 +183,7 @@ func (b *Broker) save(force bool) error {
 		for _, sub := range s.filters {
 			ss.Subs = append(ss.Subs, storedSub{sub.opts, sub.id})
 		}
-		q := storedQueue{ID: s.id}
+		q := storedQueue{ID: s.id, Stamp: s.stamp}
 		s.mu.Lock()
 		ss.Username = s.who.username
 		if s.conn != nil {
@@ -194,8 +196,10 @@ func (b *Broker) save(force bool) error {
 		for _, d := range s.pending {
 			q.Pending = append(q.Pending, storeMsg(d.m, d.qos, d.retain, d.subIDs))
 		}
-		for id := range s.inbound {
-			q.Inbound = append(q.Inbound, id)
+		for id, t := range s.inbound {
+			if t.settled() { // else a crash would leave the id without the handler's work (R30)
+				q.Inbound = append(q.Inbound, id)
+			}
 		}
 		s.mu.Unlock()
 		sessions = append(sessions, ss)
@@ -289,10 +293,15 @@ func (b *Broker) load() error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("mqtt: DataDir: %w", err)
 	}
-	for _, name := range []string{sessionsBucket, inflightBucket, retainedBucket} { // left by a crash mid-write
-		stale, _ := filepath.Glob(filepath.Join(dir, name+".*.tmp"))
-		for _, path := range stale {
-			os.Remove(path)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("mqtt: DataDir: %w", err)
+	}
+	for _, e := range entries { // left by a crash mid-write
+		for _, name := range []string{sessionsBucket, inflightBucket, retainedBucket} {
+			if strings.HasPrefix(e.Name(), name+".") && strings.HasSuffix(e.Name(), ".tmp") {
+				os.Remove(filepath.Join(dir, e.Name()))
+			}
 		}
 	}
 	sessions, err := readBucket[storedSession](dir, sessionsBucket)
@@ -311,21 +320,24 @@ func (b *Broker) load() error {
 		return fmt.Errorf("mqtt: DataDir: %s: %s", filepath.Join(dir, name), what)
 	}
 	for _, ss := range sessions {
-		if ss.ID == "" { // the in-process session's ID
+		switch {
+		case ss.ID == "": // the in-process session's ID
 			return corrupt(sessionsBucket, "session with an empty Client ID")
+		case b.sessions[ss.ID] != nil:
+			return corrupt(sessionsBucket, fmt.Sprintf("client %q stored twice", ss.ID))
 		}
 		s := &session{
-			b: b, id: ss.ID, expiry: ss.Expiry, offline: ss.Offline, who: b.storedIdent(ss.ID, ss.Username),
+			b: b, id: ss.ID, stamp: ss.Stamp, expiry: ss.Expiry, offline: ss.Offline, who: b.storedIdent(ss.ID, ss.Username),
 			filters:  map[string]subscription{},
 			inflight: map[uint16]*flight{},
-			inbound:  map[uint16]struct{}{},
+			inbound:  map[uint16]*ackTicket{},
 		}
 		if ss.Will != nil {
 			s.will = ss.Will.publish()
 		}
 		for _, sub := range ss.Subs {
-			if !validTopicFilter(sub.Filter) {
-				return corrupt(sessionsBucket, fmt.Sprintf("invalid filter %q", sub.Filter))
+			if !validTopicFilter(sub.Filter) || sub.MaximumQoS > 2 || sub.RetainHandling > 2 {
+				return corrupt(sessionsBucket, fmt.Sprintf("client %q: invalid subscription %+v", ss.ID, sub.SubscribeFilter))
 			}
 			b.addSub(sub.Filter, subscription{s: s, opts: sub.SubscribeFilter, id: sub.ID})
 		}
@@ -333,7 +345,7 @@ func (b *Broker) load() error {
 	}
 	for _, q := range queues {
 		s := b.sessions[q.ID]
-		if s == nil {
+		if s == nil || s.stamp != q.Stamp {
 			continue // the buckets are written one after the other; the session bucket wins
 		}
 		s.seq, s.lastID = q.Seq, q.LastID
@@ -353,7 +365,7 @@ func (b *Broker) load() error {
 			s.held += d.size()
 		}
 		for _, id := range q.Inbound {
-			s.inbound[id] = struct{}{}
+			s.inbound[id] = nil
 		}
 	}
 	for _, sp := range retained {

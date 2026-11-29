@@ -107,7 +107,7 @@ func (c *brokerConn) publish(p *Publish) bool {
 		if code < 0x80 {
 			s.mu.Lock()
 			if s.conn == c {
-				s.inbound[p.PacketID] = struct{}{} // recorded before routing finishes and PUBREC leaves (notes §5.4)
+				s.inbound[p.PacketID] = t // recorded before routing finishes and PUBREC leaves (notes §5.4)
 				c.b.touch()
 			}
 			s.mu.Unlock()

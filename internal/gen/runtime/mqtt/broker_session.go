@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -79,8 +80,9 @@ func (d delivery) size() int {
 // its connection while Session Expiry allows (attach, detach); its state is
 // plain data, for DataDir snapshots.
 type session struct {
-	b  *Broker
-	id string
+	b     *Broker
+	id    string
+	stamp uint64 // tells this session from an earlier one with the same Client ID in DataDir
 	// Attached connection, nil while offline. Written with b.routeMu and
 	// s.mu held, so either lock is enough to read it.
 	conn *brokerConn
@@ -105,12 +107,12 @@ type session struct {
 	inflight map[uint16]*flight // outbound, by packet id
 	seq      uint64
 	lastID   uint16
-	resend   []uint16            // in-flight ids to resend with DUP on resume, in seq order, as quota allows
-	quota    int                 // send quota left: Receive Maximum [MQTT-4.9.0-1], capped by MaxQueued
-	maxQuota int                 // the connection's initial send quota; quota never exceeds it
-	dropped  int                 // messages discarded for lack of room or size
-	overflow bool                // offline drops already logged since the last attach
-	inbound  map[uint16]struct{} // inbound QoS 2 ids awaiting PUBREL (§4.3.3)
+	resend   []uint16              // in-flight ids to resend with DUP on resume, in seq order, as quota allows
+	quota    int                   // send quota left: Receive Maximum [MQTT-4.9.0-1], capped by MaxQueued
+	maxQuota int                   // the connection's initial send quota; quota never exceeds it
+	dropped  int                   // messages discarded for lack of room or size
+	overflow bool                  // offline drops already logged since the last attach
+	inbound  map[uint16]*ackTicket // inbound QoS 2 ids awaiting PUBREL (§4.3.3), with their PUBREC's ticket (nil once restored)
 }
 
 func newSession(b *Broker, c *brokerConn) *session {
@@ -118,7 +120,8 @@ func newSession(b *Broker, c *brokerConn) *session {
 		b: b, id: c.id, conn: c, who: c.ident(),
 		filters:  map[string]subscription{},
 		inflight: map[uint16]*flight{},
-		inbound:  map[uint16]struct{}{},
+		inbound:  map[uint16]*ackTicket{},
+		stamp:    rand.Uint64(),
 	}
 	s.maxQuota = sendQuota(c)
 	s.quota = s.maxQuota

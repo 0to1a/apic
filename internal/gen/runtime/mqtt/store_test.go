@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -170,13 +171,138 @@ func TestStore_AtomicWrite(t *testing.T) {
 		t.Fatalf("DataDir holds %v, want %v", names, want)
 	}
 
-	for _, bad := range []string{"{not json", `{"Version":2}`} {
-		if err := os.WriteFile(retained, []byte(bad), 0o600); err != nil {
+	for _, bad := range []struct{ file, data string }{
+		{"retained.json", "{not json"},
+		{"retained.json", `{"Version":2}`},
+		{"sessions.json", `{"Version":1,"Items":[{"ID":"a"},{"ID":"a"}]}`},
+		{"sessions.json", `{"Version":1,"Items":[{"ID":"a","Subs":[{"Filter":"x","MaximumQoS":3}]}]}`},
+		{"sessions.json", `{"Version":1,"Items":[{"ID":"a","Subs":[{"Filter":"x","RetainHandling":3}]}]}`},
+	} {
+		empty := t.TempDir()
+		path := filepath.Join(empty, bad.file)
+		if err := os.WriteFile(path, []byte(bad.data), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := NewBroker(BrokerConfig{Listen: "127.0.0.1:0", DataDir: dir}); err == nil || !strings.Contains(err.Error(), retained) {
-			t.Fatalf("NewBroker with bucket %s: %v, want an error naming %s", bad, err, retained)
+		if _, err := NewBroker(BrokerConfig{Listen: "127.0.0.1:0", DataDir: empty}); err == nil || !strings.Contains(err.Error(), path) {
+			t.Fatalf("NewBroker with %s %s: %v, want an error naming %s", bad.file, bad.data, err, path)
 		}
+	}
+}
+
+// TestStore_CrashWhileHandlerRuns (R30): a snapshot taken while an
+// in-process handler still runs for an inbound QoS 2 message must not store
+// its id, or after a crash the resent PUBLISH would be acknowledged without
+// the handler ever seeing it.
+func TestStore_CrashWhileHandlerRuns(t *testing.T) {
+	shortStoreDelay(t, time.Hour) // snapshots only when the test takes one
+	ctx := context.Background()
+	dir := t.TempDir()
+	b := startBroker(t, BrokerConfig{DataDir: dir})
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	if err := b.Subscribe(ctx, "q", 2, func(context.Context, *Message) error {
+		entered <- struct{}{}
+		<-release
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := joinSession(t, b, "p", true, 3600)
+	send(t, p, &Publish{Topic: "q", QoS: 2, PacketID: 7, Payload: []byte("once")})
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler not called")
+	}
+	sub(t, p, Properties{}, SubscribeFilter{Filter: "z"}) // its SUBACK: the read loop is past the PUBLISH
+	if err := b.save(true); err != nil {
+		t.Fatal(err)
+	}
+	crashed := t.TempDir() // the DataDir as a crash now would leave it
+	for _, name := range []string{"sessions.json", "inflight.json", "retained.json"} {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(crashed, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(release)
+	b.Close()
+
+	b = startBroker(t, BrokerConfig{DataDir: crashed})
+	h, handled := collect()
+	if err := b.Subscribe(ctx, "q", 2, h); err != nil {
+		t.Fatal(err)
+	}
+	p, ack := joinSession(t, b, "p", false, 3600)
+	if !ack.SessionPresent {
+		t.Fatal("Session Present 0 after the crash")
+	}
+	send(t, p, &Publish{Dup: true, Topic: "q", QoS: 2, PacketID: 7, Payload: []byte("once")})
+	expectLocal(t, handled, "q", "once") // routed again: a duplicate at worst, never a loss
+	if r := recvType[*Pubrec](t, p); r.PacketID != 7 || r.ReasonCode != Success {
+		t.Fatalf("PUBREC %+v", r)
+	}
+}
+
+// TestStore_StaleQueueSkipped: the queue bucket written by an earlier
+// session with the same Client ID (only sessions.json was replaced, as a
+// crash between the two renames leaves it) is not given to the new session.
+func TestStore_StaleQueueSkipped(t *testing.T) {
+	dir := t.TempDir()
+	inflight := filepath.Join(dir, "inflight.json")
+	b := startBroker(t, BrokerConfig{DataDir: dir})
+	s, _ := joinSession(t, b, "s", true, 3600)
+	sub(t, s, Properties{}, SubscribeFilter{Filter: "q", MaximumQoS: 1})
+	s.Close()
+	waitFor(t, "s to go offline", offline(b, "s"))
+	pub(t, joinAs(t, b, "p", Properties{}), &Publish{Topic: "q", QoS: 1, Payload: []byte("stale")})
+	b.Close()
+	old, err := os.ReadFile(inflight)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	b = startBroker(t, BrokerConfig{DataDir: dir})
+	joinSession(t, b, "s", true, 3600) // Clean Start: the queued message is discarded
+	b.Close()
+	if err := os.WriteFile(inflight, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	b = startBroker(t, BrokerConfig{DataDir: dir})
+	s, ack := joinSession(t, b, "s", false, 3600)
+	if !ack.SessionPresent {
+		t.Fatal("Session Present 0 after restart")
+	}
+	send(t, s, &Pingreq{})
+	recvType[*Pingresp](t, s) // not the discarded message
+}
+
+// TestStore_DataDirWithGlobChars: the stale temporary file sweep only
+// touches DataDir itself, whatever characters its path holds.
+func TestStore_DataDirWithGlobChars(t *testing.T) {
+	base := t.TempDir()
+	dir, lookalike := filepath.Join(base, "data[x]"), filepath.Join(base, "datax")
+	for _, d := range []string{dir, lookalike} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "sessions.json.1.tmp"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := NewBroker(BrokerConfig{Listen: "127.0.0.1:0", DataDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.Close()
+	if _, err := os.Stat(filepath.Join(lookalike, "sessions.json.1.tmp")); err != nil {
+		t.Fatalf("file outside DataDir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sessions.json.1.tmp")); err == nil {
+		t.Fatal("stale temporary file in DataDir not removed")
 	}
 }
 
@@ -211,4 +337,32 @@ func TestStore_DeadlinesSurviveRestart(t *testing.T) {
 	if _, ack := joinSession(t, b, "kept", false, 3600); !ack.SessionPresent {
 		t.Fatal("Session Present 0 for a session that has not expired")
 	}
+}
+
+// TestStore_PublishRacingClose: every application Publish that returned nil
+// is in the final snapshot; later ones fail.
+func TestStore_PublishRacingClose(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	b := startBroker(t, BrokerConfig{DataDir: dir})
+	last := make(chan int)
+	go func() {
+		n := 0
+		for b.Publish(ctx, "r", []byte(strconv.Itoa(n+1)), 1, true) == nil {
+			n++
+		}
+		last <- n
+	}()
+	time.Sleep(20 * time.Millisecond)
+	b.Close()
+	n := <-last
+	if n == 0 {
+		t.Fatal("no Publish before Close")
+	}
+	b = startBroker(t, BrokerConfig{DataDir: dir})
+	h, got := collect()
+	if err := b.Subscribe(ctx, "r", 1, h); err != nil {
+		t.Fatal(err)
+	}
+	expectLocal(t, got, "r", strconv.Itoa(n))
 }
