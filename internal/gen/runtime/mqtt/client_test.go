@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -800,5 +801,16 @@ func TestClient_HeldNotAckedOnClose(t *testing.T) {
 	go c.Close()
 	if p := recv(t, nc); p.Type() != TypeDisconnect {
 		t.Fatalf("got %#v, want DISCONNECT and no ack", p)
+	}
+}
+
+// Final review #9: a TLS config with a plain-TCP URL is a mistake, not a
+// silent downgrade.
+func TestDial_TLSConfigNeedsTLSScheme(t *testing.T) {
+	for _, u := range []string{"tcp://127.0.0.1:1", "mqtt://127.0.0.1:1"} {
+		_, err := Dial(clientTestCtx(t), ClientConfig{URL: u, TLS: &tls.Config{}})
+		if err == nil || !strings.Contains(err.Error(), "TLS config set") {
+			t.Fatalf("Dial(%q) with TLS = %v, want the TLS config error", u, err)
+		}
 	}
 }

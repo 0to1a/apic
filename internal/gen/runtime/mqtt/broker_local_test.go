@@ -435,3 +435,21 @@ func TestLocal_DropLoggedOncePerEpisode(t *testing.T) {
 		t.Fatalf("drop logged %d times, want once", n)
 	}
 }
+
+// Final review #8: b.Publish refuses a message whose PUBLISH would exceed
+// MaxPacketSize, like a network client's.
+func TestLocal_PublishTooLarge(t *testing.T) {
+	b := startBroker(t, BrokerConfig{MaxPacketSize: 1000})
+	ctx := context.Background()
+	h, got := collect()
+	b.Subscribe(ctx, "big", 0, h)
+	if err := b.Publish(ctx, "big", make([]byte, 1000), 1, false); err == nil {
+		t.Fatal("oversized publish accepted")
+	}
+	if err := b.Publish(ctx, "big", make([]byte, 900), 1, false); err != nil {
+		t.Fatalf("publish within the limit: %v", err)
+	}
+	if m := <-got; len(m.Payload) != 900 {
+		t.Fatalf("got %d bytes", len(m.Payload))
+	}
+}

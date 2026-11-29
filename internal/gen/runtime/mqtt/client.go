@@ -135,6 +135,9 @@ func newClient(cfg ClientConfig) (*Client, error) {
 	default:
 		return nil, fmt.Errorf("mqtt: URL %q: scheme must be tcp, mqtt, tls or mqtts", cfg.URL)
 	}
+	if c.network == "tcp" && cfg.TLS != nil {
+		return nil, fmt.Errorf("mqtt: URL %q: TLS config set but URL scheme is %s://; use tls:// or mqtts://", cfg.URL, u.Scheme)
+	}
 	if u.Hostname() == "" {
 		return nil, fmt.Errorf("mqtt: URL %q: no host", cfg.URL)
 	}

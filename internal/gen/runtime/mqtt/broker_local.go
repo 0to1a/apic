@@ -60,6 +60,12 @@ func (b *Broker) Publish(_ context.Context, topic string, payload []byte, qos by
 	if !validTopicName(topic) || qos > 2 {
 		return fmt.Errorf("mqtt: publish: invalid topic %q or QoS %d", topic, qos)
 	}
+	// As a network client's: no subscriber could be sent a larger one.
+	p := &Publish{Topic: topic, Payload: payload, QoS: qos, PacketID: uint16(min(qos, 1))}
+	var n byteCounter
+	if len(payload) > int(b.cfg.MaxPacketSize) || WritePacket(&n, p) != nil || n > byteCounter(b.cfg.MaxPacketSize) {
+		return fmt.Errorf("mqtt: publish %q: message larger than the maximum packet size (%d bytes)", topic, b.cfg.MaxPacketSize)
+	}
 	if !b.enter() {
 		return errBrokerClosed
 	}
