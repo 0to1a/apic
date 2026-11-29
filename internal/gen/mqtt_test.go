@@ -325,6 +325,32 @@ func TestMQTT(t *testing.T) {
 	}
 }
 
+// A refused subscription makes RunMQTT return, and it is logged (final
+// review #6): RunMQTT usually runs in a goroutine whose error nobody reads.
+func TestMQTTSubscribeRefusedLogged(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	broker, err := OpenMQTT(ctx, MQTTConfig{Listen: "127.0.0.1:0", ACL: func(_, _, topic string, write bool) bool {
+		return write || topic != "devices/+/telemetry"
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close()
+	ext, err := OpenMQTT(ctx, MQTTConfig{URL: "tcp://" + broker.conn.(*mqtt.Broker).Addr().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ext.Close()
+	log := &logs{}
+	if err := RunMQTT(ctx, ext, &mqttService{}, WithLogger(log)); err == nil {
+		t.Fatal("RunMQTT = nil, want the refusal")
+	}
+	if !strings.Contains(log.String(), "apic: mqtt subscribe devices/+/telemetry: ") {
+		t.Fatalf("log = %q, want the refused subscription", log)
+	}
+}
+
 // TestMQTTNetwork drives the glue over real TCP with our own MQTT 5 client as
 // the device, in both modes: embedded (the app is the broker) and external
 // (the app is a client of a second embedded broker standing in for e.g.

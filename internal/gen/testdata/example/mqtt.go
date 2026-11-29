@@ -116,9 +116,10 @@ func (m *MQTT) Close() error {
 }
 
 // RunMQTT subscribes svc to every topic under `mqtt: subscribe:` and
-// blocks until ctx is done. A message whose payload doesn't bind, or whose
-// handler returns an error, is logged to the Logger (OpenMQTT's, unless opts
-// override it) and dropped; it is still acknowledged.
+// blocks until ctx is done; a refused subscription is logged and returned.
+// A message whose payload doesn't bind, or whose handler returns an error, is
+// logged to the Logger (OpenMQTT's, unless opts override it) and dropped; it
+// is still acknowledged.
 func RunMQTT(ctx context.Context, m *MQTT, svc Service, opts ...Option) error {
 	cfg := *m.cfg
 	for _, opt := range opts {
@@ -141,6 +142,7 @@ func RunMQTT(ctx context.Context, m *MQTT, svc Service, opts ...Option) error {
 		}
 		return nil
 	}); err != nil {
+		logf("apic: mqtt subscribe %s: %v", "devices/+/telemetry", err)
 		return err
 	}
 	<-ctx.Done()
