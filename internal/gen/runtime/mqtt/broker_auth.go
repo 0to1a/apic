@@ -1,0 +1,49 @@
+package mqtt
+
+import (
+	"crypto/subtle"
+	"slices"
+)
+
+// login reports whether the credentials are accepted and returns the ledger
+// user whose Rules apply to the connection (nil: no ledger rules). With
+// neither Auth nor Users every client is accepted. Either the ledger or Auth
+// may accept; a client accepted by Auth still gets the Rules of a ledger user
+// with the same name, so Auth cannot widen a ledger user's access.
+func (b *Broker) login(clientID, username string, password []byte) (bool, *User) {
+	var named *User
+	for i := range b.cfg.Users {
+		u := &b.cfg.Users[i]
+		if u.Username != username {
+			continue
+		}
+		if subtle.ConstantTimeCompare([]byte(u.Password), password) == 1 {
+			return true, u
+		}
+		if named == nil {
+			named = u
+		}
+	}
+	if b.cfg.Auth != nil {
+		return b.cfg.Auth(clientID, username, password), named
+	}
+	return len(b.cfg.Users) == 0, nil
+}
+
+// allowed reports whether c may read (subscribe to) or write (publish to)
+// topic, a topic name or filter. The ledger user's Rules and the ACL func must
+// both allow it. A shared subscription is checked on the filter it wraps.
+//
+// shortcut: a subscribe filter is matched against rule filters as if it were
+// a topic name, so rule "a/+" admits filter "a/#"; Task 5 must re-check read
+// permission per delivered topic (notes §8.1).
+func (c *brokerConn) allowed(topic string, write bool) bool {
+	_, topic, _ = splitShare(topic)
+	if u := c.user; u != nil && len(u.Rules) > 0 && !slices.ContainsFunc(u.Rules, func(r ACLRule) bool {
+		return (write && r.Write || !write && r.Read) && matchTopic(r.Filter, topic)
+	}) {
+		return false
+	}
+	acl := c.b.cfg.ACL
+	return acl == nil || acl(c.id, c.connect.Username, topic, write)
+}
