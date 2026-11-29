@@ -83,12 +83,17 @@ mqtt:
 		t.Errorf("pub = %+v", p)
 	}
 	found := 0
-	for _, ty := range r.Types {
+	for _, ty := range r.MQTTTypes {
 		if ty.Name == s.Message.Name || ty.Name == p.Message.Name {
 			found++
 		}
 	}
 	if found != 2 {
-		t.Errorf("message structs not appended to Types")
+		t.Errorf("message structs not appended to MQTTTypes")
+	}
+	for _, ty := range r.Types {
+		if ty.Name == s.Message.Name || ty.Name == p.Message.Name {
+			t.Errorf("message struct %s in Types: it would reach the TypeScript output", ty.Name)
+		}
 	}
 }

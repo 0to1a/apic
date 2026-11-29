@@ -93,6 +93,7 @@ type ContractIR struct {
 	ServiceName   string
 	Middlewares   []MiddlewareIR
 	Types         []StructIR // named types plus auto-named inline request/response types
+	MQTTTypes     []StructIR // MQTT message structs: Go only, no TypeScript output
 	Routes        []RouteIR
 	Crons         []CronIR
 	MQTTSubscribe []MQTTTopicIR

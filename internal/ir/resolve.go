@@ -280,7 +280,7 @@ func Resolve(c *contract.Contract) (*ContractIR, error) {
 			if err != nil {
 				return nil, err
 			}
-			out.Types = append(out.Types, m.Message)
+			out.MQTTTypes = append(out.MQTTTypes, m.Message)
 			*dir.out = append(*dir.out, m)
 		}
 	}

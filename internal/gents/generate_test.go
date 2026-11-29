@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/0to1a/apic/internal/contract"
@@ -79,5 +80,34 @@ func TestGenerate_StreamClient(t *testing.T) {
 	cmd.Dir = dir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("node stream_client.test.ts failed: %v\n%s", err, out)
+	}
+}
+
+// TestGenerate_NoMQTTTypes: MQTT has no TypeScript output, so the MQTT
+// message structs stay out of it (final review #7).
+func TestGenerate_NoMQTTTypes(t *testing.T) {
+	data, err := os.ReadFile("../gen/testdata/example.yaml") // has an mqtt: block
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := contract.Parse(data)
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	resolved, err := ir.Resolve(c)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	if len(resolved.MQTTSubscribe) == 0 {
+		t.Fatal("example has no MQTT topics")
+	}
+	got, err := Generate(resolved)
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	for _, m := range append(resolved.MQTTSubscribe, resolved.MQTTPublish...) {
+		if strings.Contains(string(got), "interface "+m.Message.Name+" ") {
+			t.Errorf("TypeScript output has MQTT message %s", m.Message.Name)
+		}
 	}
 }
