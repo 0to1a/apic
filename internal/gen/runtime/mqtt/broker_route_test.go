@@ -2,6 +2,7 @@ package mqtt
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net"
 	"slices"
@@ -735,4 +736,150 @@ func TestRoute_HeldLimitCountsProperties(t *testing.T) {
 			t.Fatalf("got %#v", pk)
 		}
 	}
+}
+
+// Final review #2: one SUBSCRIBE can't multiply the retained store. Repeated
+// filters count once (the last wins) and many distinct filters cost one pass
+// over the retained messages, not one each.
+func TestRoute_SubscribeAmplificationBounded(t *testing.T) {
+	var reads atomic.Int64
+	b := startBroker(t, BrokerConfig{ACL: func(_, _, topic string, write bool) bool {
+		if !write && strings.HasPrefix(topic, "r/") {
+			return reads.Add(1) <= 10000 // one call per delivery queued; deny beyond, so a regression stays cheap
+		}
+		return true
+	}})
+	const n = 5000
+	for i := range n {
+		b.Publish(context.Background(), "r/"+strconv.Itoa(i), []byte("x"), 0, true)
+	}
+	c := joinAs(t, b, "c", Properties{})
+	same := make([]SubscribeFilter, 4000)
+	for i := range same {
+		same[i] = SubscribeFilter{Filter: "#"}
+	}
+	start := time.Now()
+	sub(t, c, Properties{}, same...)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("SUBACK after %v", d)
+	} else {
+		t.Logf("SUBACK for 4000 copies of # over %d retained after %v", n, d)
+	}
+	waitFor(t, "retained deliveries", func() bool { return reads.Load() >= n })
+	time.Sleep(50 * time.Millisecond)
+	if got := reads.Load(); got != n {
+		t.Fatalf("%d retained deliveries queued for 4000 copies of #, want %d", got, n)
+	}
+
+	distinct := make([]SubscribeFilter, 4000)
+	for i := range distinct {
+		distinct[i] = SubscribeFilter{Filter: "x/" + strconv.Itoa(i) + "/#"}
+	}
+	start = time.Now()
+	c2 := joinAs(t, b, "c2", Properties{})
+	sub(t, c2, Properties{}, distinct...)
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("SUBACK for 4000 distinct filters after %v", d)
+	} else {
+		t.Logf("SUBACK for 4000 distinct filters after %v", d)
+	}
+}
+
+// Final review #4: retained QoS 0 replay is paced as the client reads, not
+// cut at the socket queue's MaxQueued; a live QoS 0 message queues behind it.
+func TestRoute_RetainedReplayPaced(t *testing.T) {
+	b := startBroker(t, BrokerConfig{})
+	const n = 5000
+	for i := range n {
+		b.Publish(context.Background(), "r/"+strconv.Itoa(i), []byte("old"), 0, true)
+	}
+	c := joinAs(t, b, "c", Properties{})
+	sub(t, c, Properties{}, SubscribeFilter{Filter: "r/#"})
+	time.Sleep(50 * time.Millisecond) // the client isn't reading yet: most of the replay waits
+	b.Publish(context.Background(), "r/7", []byte("new"), 0, false)
+	c.SetDeadline(time.Now().Add(20 * time.Second))
+	seen := map[string]bool{}
+	for len(seen) < n || !seen["new"] {
+		p := recvType[*Publish](t, c)
+		if string(p.Payload) == "new" {
+			if !seen["r/7"] {
+				t.Fatal("live message overtook its retained copy")
+			}
+			seen["new"] = true
+			continue
+		}
+		seen[p.Topic] = true
+	}
+}
+
+// Final review #2: over MaxRetained a new retained topic is not stored (but
+// still routed live, logged once); replacing or clearing a stored one works.
+func TestBroker_MaxRetained(t *testing.T) {
+	l := &countLogger{t: t}
+	b, err := NewBroker(BrokerConfig{Listen: "127.0.0.1:0", MaxRetained: 6, Logger: l}) // 4 $SYS + 2
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	retained := func() int {
+		b.routeMu.Lock()
+		defer b.routeMu.Unlock()
+		return len(b.retained)
+	}
+	waitFor(t, "$SYS", func() bool { return retained() == 4 })
+	live := joinAs(t, b, "live", Properties{})
+	sub(t, live, Properties{}, SubscribeFilter{Filter: "r/#"})
+	ctx := context.Background()
+	for _, topic := range []string{"r/a", "r/b", "r/c", "r/d"} {
+		b.Publish(ctx, topic, []byte("1"), 0, true)
+		expectPub(t, live, topic, "1") // routed live either way
+	}
+	b.Publish(ctx, "r/a", []byte("2"), 0, true) // replacing at the cap works
+	expectPub(t, live, "r/a", "2")
+	if n := retained(); n != 6 {
+		t.Fatalf("%d retained, want 6", n)
+	}
+	c := joinAs(t, b, "c", Properties{})
+	sub(t, c, Properties{}, SubscribeFilter{Filter: "r/#"})
+	got := map[string]string{}
+	for range 2 {
+		p := recvPub(t, c)
+		got[p.Topic] = string(p.Payload)
+	}
+	if got["r/a"] != "2" || got["r/b"] != "1" {
+		t.Fatalf("retained = %v, want r/a=2 r/b=1", got)
+	}
+	if n := l.retained.Load(); n != 1 {
+		t.Fatalf("MaxRetained logged %d times, want once", n)
+	}
+	b.Publish(ctx, "r/b", nil, 0, true) // clearing frees a slot
+	b.Publish(ctx, "r/e", []byte("1"), 0, true)
+	b.routeMu.Lock()
+	_, ok := b.retained["r/e"]
+	b.routeMu.Unlock()
+	if !ok {
+		t.Fatal("r/e not stored after r/b was cleared")
+	}
+}
+
+// Final review #2: over MaxSessions a new persistent session is refused with
+// 0x97; resuming one, or a clean session, still connects.
+func TestBroker_MaxSessions(t *testing.T) {
+	b := startBroker(t, BrokerConfig{MaxSessions: 2})
+	for _, id := range []string{"p1", "p2"} {
+		nc, _ := joinSession(t, b, id, true, 60)
+		nc.Close()
+		waitFor(t, id+" offline", offline(b, id))
+	}
+	nc := dialBroker(t, b)
+	if ack := connect(t, nc, &Connect{CleanStart: true, ClientID: "p3", Properties: expiryProps(60)}); ack.ReasonCode != QuotaExceeded {
+		t.Fatalf("CONNACK 0x%02X, want 0x97", byte(ack.ReasonCode))
+	}
+	if _, ack := joinSession(t, b, "p1", false, 60); !ack.SessionPresent {
+		t.Fatal("resume: no session present")
+	}
+	joinSession(t, b, "clean", true, 0)
 }

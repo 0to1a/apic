@@ -30,6 +30,8 @@ type BrokerConfig struct {
 	MaxPacketSize uint32 // 0 → 1 << 20
 	MaxClients    int    // 0 → 10000
 	MaxQueued     int    // per-client outbound queue; 0 → 1000
+	MaxRetained   int    // retained topics ($SYS included); 0 → 100000. Over it a new retained topic is routed but not stored
+	MaxSessions   int    // sessions, connected or not; 0 → 10000. Over it a new persistent session is refused (0x97)
 	Logger        Logger // nil → log.Default()
 }
 
@@ -74,6 +76,7 @@ type Broker struct {
 	localStop  chan struct{} // closed by Close: workers finish their queues and exit
 	localBytes atomic.Int64  // queued for workers
 	localOver  atomic.Bool   // QoS 0 local deliveries are being dropped
+	retainFull atomic.Bool   // MaxRetained reached: logged once until a retained topic is cleared
 
 	received, sent atomic.Int64 // application messages, for $SYS
 
@@ -121,6 +124,12 @@ func NewBroker(cfg BrokerConfig) (*Broker, error) {
 	}
 	if cfg.MaxQueued <= 0 {
 		cfg.MaxQueued = 1000
+	}
+	if cfg.MaxRetained <= 0 {
+		cfg.MaxRetained = 100000
+	}
+	if cfg.MaxSessions <= 0 {
+		cfg.MaxSessions = 10000
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = log.Default()

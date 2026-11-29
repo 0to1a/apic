@@ -388,13 +388,17 @@ func TestLocal_HeldAcksBounded(t *testing.T) {
 }
 
 type countLogger struct {
-	t *testing.T
-	n atomic.Int32
+	t        *testing.T
+	n        atomic.Int32 // QoS 0 drop episodes
+	retained atomic.Int32 // MaxRetained reached
 }
 
 func (l *countLogger) Printf(format string, args ...any) {
 	if strings.Contains(format, "dropping QoS 0") {
 		l.n.Add(1)
+	}
+	if strings.Contains(format, "MaxRetained") {
+		l.retained.Add(1)
 	}
 	l.t.Logf(format, args...)
 }

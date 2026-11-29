@@ -151,15 +151,21 @@ func newMessage(p *Publish, from string) *message {
 // on a client or a handler (R21).
 func (b *Broker) publish(m *message, ack *ackTicket) (n int) {
 	var local []localTarget
+	retainFull := false
 	b.routeMu.Lock()
 	if m.retain {
 		if !strings.HasPrefix(m.topic, "$") { // $SYS is not stored
 			b.touchRetained()
 		}
-		if len(m.payload) == 0 {
+		_, stored := b.retained[m.topic]
+		switch {
+		case len(m.payload) == 0:
 			delete(b.retained, m.topic) // [MQTT-3.3.1-6/7]
-		} else {
+			b.retainFull.Store(false)
+		case stored || len(b.retained) < b.cfg.MaxRetained || strings.HasPrefix(m.topic, "$"): // $SYS counts, but is never refused
 			b.retained[m.topic] = m // [MQTT-3.3.1-5]
+		default:
+			retainFull = b.retainFull.CompareAndSwap(false, true)
 		}
 	}
 	match := b.subs.match(m.topic)
@@ -204,6 +210,9 @@ func (b *Broker) publish(m *message, ack *ackTicket) (n int) {
 	}
 	b.routeMu.Unlock()
 	b.logLocalDrop(dropping)
+	if retainFull {
+		b.log.Printf("mqtt: %d retained topics (MaxRetained): new retained topics are routed but not stored", b.cfg.MaxRetained)
+	}
 
 	for s := range merged {
 		s.drain()
@@ -255,23 +264,44 @@ func (c *brokerConn) subscribe(p *Subscribe) {
 	}
 	b := c.b
 	b.routeMu.Lock()
-	var retained []delivery
+	last := make(map[string]int, len(p.Filters))
 	for i, f := range p.Filters {
-		if codes[i] >= 0x80 || !c.owns() {
-			continue
+		last[f.Filter] = i
+	}
+	var want subtree[subscription] // the new subscriptions that get retained messages, by filter
+	wanted := false
+	for i, f := range p.Filters {
+		if codes[i] >= 0x80 || last[f.Filter] != i || !c.owns() {
+			continue // a filter repeated in one SUBSCRIBE: the last one wins
 		}
 		sub := subscription{s: c.sess, opts: f, id: subID}
 		existed := b.addSub(f.Filter, sub) // replaces an identical filter's options [MQTT-3.8.4-3]
-		_, inner, shared := splitShare(f.Filter)
-		if shared || f.RetainHandling == 2 || f.RetainHandling == 1 && existed {
+		if _, _, shared := splitShare(f.Filter); shared || f.RetainHandling == 2 || f.RetainHandling == 1 && existed {
 			continue // [MQTT-3.3.1-10/11]; shared subscriptions get none (§4.8.2)
 		}
+		want.add(f.Filter, f.Filter, sub)
+		wanted = true
+	}
+	// One pass over the retained messages for all filters, up to what the
+	// session's budget can hold: a SUBSCRIBE can't multiply the store.
+	var retained []delivery
+	over := false
+	if wanted {
+		room, bytes := c.sess.room()
+	scan:
 		for topic, m := range b.retained {
 			if m.expired() {
 				delete(b.retained, topic)
-			} else if matchTopic(inner, topic) {
-				d := sub.delivery(m, true)
-				d.retain = true // always set on subscribe (§3.3.1.3)
+				continue
+			}
+			for _, e := range want.match(topic).subs {
+				d := e.val.delivery(m, true)
+				d.retain, d.replay = true, true // RETAIN always set on subscribe (§3.3.1.3)
+				if room--; room < 0 || bytes < d.size() {
+					over = true
+					break scan
+				}
+				bytes -= d.size()
 				retained = append(retained, d)
 			}
 		}
@@ -280,10 +310,11 @@ func (c *brokerConn) subscribe(p *Subscribe) {
 	// any live message can match the new subscriptions; read permission is
 	// checked by drain, after the lock.
 	c.enqueue(&Suback{PacketID: p.PacketID, ReasonCodes: codes})
-	for _, d := range retained {
-		c.sess.push(d)
-	}
+	c.sess.push(retained...)
 	b.routeMu.Unlock()
+	if over {
+		c.sess.logNote("retained messages over the session's queue limits, not all sent")
+	}
 	c.sess.drain()
 }
 

@@ -51,6 +51,7 @@ type delivery struct {
 	qos    byte
 	retain bool
 	subIDs []uint32
+	replay bool // a retained message sent on subscribe
 }
 
 // flight is an outbound QoS > 0 PUBLISH sent and not yet fully acknowledged.
@@ -99,20 +100,26 @@ type session struct {
 	ended   bool                    // removed from routing; takes no new subscriptions
 
 	mu       sync.Mutex
-	who      ident              // ACL identity of the last connection
-	inbox    []delivery         // routed, read permission not yet checked; see drain
-	draining bool               // a goroutine is in drain
-	pending  []delivery         // QoS > 0 waiting for send quota, FIFO
-	held     int                // bytes of QoS > 0 messages pending or in flight
-	inflight map[uint16]*flight // outbound, by packet id
-	seq      uint64
-	lastID   uint16
-	resend   []uint16              // in-flight ids to resend with DUP on resume, in seq order, as quota allows
-	quota    int                   // send quota left: Receive Maximum [MQTT-4.9.0-1], capped by MaxQueued
-	maxQuota int                   // the connection's initial send quota; quota never exceeds it
-	dropped  int                   // messages discarded for lack of room or size
-	overflow bool                  // offline drops already logged since the last attach
-	inbound  map[uint16]*ackTicket // inbound QoS 2 ids awaiting PUBREL (§4.3.3), with their PUBREC's ticket (nil once restored)
+	who      ident      // ACL identity of the last connection
+	inbox    []delivery // routed, read permission not yet checked; see drain
+	inboxLen int        // bytes in inbox, by delivery.size
+	draining bool       // a goroutine is in drain
+	// QoS 0 waiting for room in the connection's queue, FIFO: retained replay,
+	// and any QoS 0 routed while some is waiting (so it can't overtake it).
+	backlog     []delivery
+	backlogLen  int                // bytes in backlog
+	backlogDrop bool               // a backlog drop was logged since the backlog last emptied
+	pending     []delivery         // QoS > 0 waiting for send quota, FIFO
+	held        int                // bytes of QoS > 0 messages pending or in flight
+	inflight    map[uint16]*flight // outbound, by packet id
+	seq         uint64
+	lastID      uint16
+	resend      []uint16              // in-flight ids to resend with DUP on resume, in seq order, as quota allows
+	quota       int                   // send quota left: Receive Maximum [MQTT-4.9.0-1], capped by MaxQueued
+	maxQuota    int                   // the connection's initial send quota; quota never exceeds it
+	dropped     int                   // messages discarded for lack of room or size
+	overflow    bool                  // offline drops already logged since the last attach
+	inbound     map[uint16]*ackTicket // inbound QoS 2 ids awaiting PUBREL (§4.3.3), with their PUBREC's ticket (nil once restored)
 }
 
 func newSession(b *Broker, c *brokerConn) *session {
@@ -148,12 +155,25 @@ func (s *session) allowed(topic string) bool {
 	return s.b.allowed(who, topic, false)
 }
 
-// push appends d to the inbox. Routing calls it under b.routeMu, which fixes
+// push appends ds to the inbox. Routing calls it under b.routeMu, which fixes
 // the delivery order, and calls drain once the lock is released.
-func (s *session) push(d delivery) {
+func (s *session) push(ds ...delivery) {
 	s.mu.Lock()
-	s.inbox = append(s.inbox, d)
+	s.inbox = append(s.inbox, ds...)
+	for _, d := range ds {
+		s.inboxLen += d.size()
+	}
 	s.mu.Unlock()
+}
+
+// room returns how many more messages, and bytes, s can take before its held
+// limits (see heldPerQueued), counting what waits in the inbox and the
+// backlog besides the QoS > 0 messages.
+func (s *session) room() (n, bytes int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.cfg.MaxQueued*heldPerQueued - len(s.inbox) - len(s.backlog) - len(s.pending),
+		heldPerMaxPacket*int(s.b.cfg.MaxPacketSize) - s.held - s.backlogLen - s.inboxLen
 }
 
 // drain checks read permission for each inbox entry, in order and with no
@@ -173,12 +193,13 @@ func (s *session) drain() {
 		d := s.inbox[0]
 		s.inbox[0] = delivery{}
 		s.inbox = s.inbox[1:]
+		s.inboxLen -= d.size()
 		who := s.who
 		s.mu.Unlock()
 		ok := s.b.allowed(who, d.m.topic, false)
 		s.mu.Lock()
 		if ok {
-			if _, note := s.deliverLocked(d); note != "" {
+			if _, note := s.deliverLocked(d); note != "" && !slices.Contains(notes, note) {
 				notes = append(notes, note)
 			}
 		}
@@ -206,24 +227,45 @@ func (s *session) deliver(d delivery) bool {
 
 // deliverLocked queues d with s.mu held and returns what to log once s.mu is
 // released. QoS 0 goes straight to the connection and is refused when its
-// queue is full or the session is offline. QoS > 0 waits in pending until the
-// send quota allows it. Over the held limits, a connected client is
-// disconnected with 0x97 and d refused; an offline session, with nobody to
-// disconnect, drops its oldest pending messages to make room (notes §9).
+// queue is full or the session is offline; retained replay instead waits in
+// the backlog, paced as the client reads, and so does any QoS 0 behind it.
+// QoS > 0 waits in pending until the send quota allows it. Over the held
+// limits (which count the backlog too), a connected client is disconnected
+// with 0x97 and d refused; an offline session, with nobody to disconnect,
+// drops its oldest pending messages to make room (notes §9). Retained replay
+// over the limits is dropped instead, never a reason to disconnect.
 func (s *session) deliverLocked(d delivery) (ok bool, note string) {
+	over := func() bool {
+		return len(s.pending)+len(s.backlog) >= s.b.cfg.MaxQueued*heldPerQueued || s.held+s.backlogLen+d.size() > heldPerMaxPacket*int(s.b.cfg.MaxPacketSize)
+	}
 	if d.qos == 0 {
 		if s.conn == nil {
 			return false, ""
 		}
-		if p := s.packet(d, 0); p != nil && !s.conn.enqueue(p) {
-			s.dropped++
-			return false, ""
+		if !d.replay && len(s.backlog) == 0 {
+			if p := s.packet(d, 0); p != nil && !s.conn.enqueue(p) {
+				s.dropped++
+				return false, ""
+			}
+			return true, ""
 		}
+		if over() {
+			s.dropped++
+			if !s.backlogDrop {
+				s.backlogDrop = true
+				note = "QoS 0 backlog over the queue limits, dropping retained and QoS 0 messages"
+			}
+			return false, note
+		}
+		s.backlog = append(s.backlog, d)
+		s.backlogLen += d.size()
+		s.feed()
 		return true, ""
 	}
 	s.b.touch()
-	over := func() bool {
-		return len(s.pending) >= s.b.cfg.MaxQueued*heldPerQueued || s.held+d.size() > heldPerMaxPacket*int(s.b.cfg.MaxPacketSize)
+	if d.replay && over() {
+		s.dropped++
+		return false, "retained messages over the session's queue limits, not all sent"
 	}
 	if s.conn == nil && over() {
 		for len(s.pending) > 0 && over() {
@@ -248,6 +290,33 @@ func (s *session) deliverLocked(d delivery) (ok bool, note string) {
 	s.pending = append(s.pending, d)
 	s.pump()
 	return true, note
+}
+
+// feed hands the backlog to the connection while its queue has room; once it
+// is full, the writer calls refill when the client has read half of it.
+// s.mu is held.
+func (s *session) feed() {
+	for len(s.backlog) > 0 && s.conn != nil {
+		d := s.backlog[0]
+		if p := s.packet(d, 0); p != nil && !s.conn.offer(p) {
+			return
+		}
+		s.backlog[0] = delivery{}
+		s.backlog = s.backlog[1:]
+		s.backlogLen -= d.size()
+	}
+	if len(s.backlog) == 0 {
+		s.backlogDrop = false
+	}
+}
+
+// refill feeds the backlog to c, called by c's writer with no lock held.
+func (s *session) refill(c *brokerConn) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conn == c {
+		s.feed()
+	}
 }
 
 // logNote logs note unless empty; called without s.mu (Logger is user code).
@@ -411,7 +480,8 @@ func (b *Broker) attach(c *brokerConn, ack *Connack) ReasonCode {
 	case b.closed:
 		b.mu.Unlock()
 		return ServerUnavailable
-	case old == nil && len(b.conns) >= b.cfg.MaxClients:
+	case old == nil && len(b.conns) >= b.cfg.MaxClients,
+		b.sessions[c.id] == nil && sessionExpiry(c.connect) > 0 && len(b.sessions) >= b.cfg.MaxSessions:
 		b.mu.Unlock()
 		return QuotaExceeded
 	}
@@ -482,6 +552,7 @@ func (s *session) resume(c *brokerConn) {
 		}
 	}
 	s.pump()
+	s.feed()
 }
 
 // detach unregisters c unless another connection has taken its Client ID
@@ -506,6 +577,7 @@ func (b *Broker) detach(c *brokerConn) {
 		b.routeMu.Lock()
 		s.mu.Lock()
 		s.conn = nil
+		s.backlog, s.backlogLen, s.backlogDrop = nil, 0, false // QoS 0 is not kept for an offline session
 		s.mu.Unlock()
 		b.routeMu.Unlock()
 	}

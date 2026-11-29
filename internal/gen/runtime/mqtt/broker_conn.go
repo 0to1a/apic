@@ -37,6 +37,7 @@ type brokerConn struct {
 	acks      []*ackTicket // QoS > 0 acks in PUBLISH order, waiting to be queued (broker_local.go)
 	publishes int          // PUBLISH packets queued and not yet taken by the writer
 	closing   bool         // final packet queued; later packets are discarded
+	starved   bool         // offer found the queue full: refill the session's backlog once it drains
 	wake      chan struct{}
 	done      chan struct{} // closed when the writer has exited and closed the socket
 }
@@ -225,6 +226,19 @@ func (c *brokerConn) enqueueLocked(p Packet) bool {
 	return true
 }
 
+// offer queues QoS 0 p if fewer than MaxQueued PUBLISHes are queued and
+// otherwise marks the connection starved, so the writer refills the session's
+// backlog once half of the queue is written.
+func (c *brokerConn) offer(p *Publish) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.publishes >= c.b.cfg.MaxQueued {
+		c.starved = true
+		return false
+	}
+	return c.enqueueLocked(p)
+}
+
 func (c *brokerConn) isClosing() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -268,6 +282,13 @@ func (c *brokerConn) writeLoop() {
 			case *Disconnect:
 				return
 			}
+		}
+		c.mu.Lock()
+		refill := c.starved && c.publishes <= c.b.cfg.MaxQueued/2 // else more was queued meanwhile: c.wake is set
+		c.starved = c.starved && !refill
+		c.mu.Unlock()
+		if refill {
+			c.sess.refill(c)
 		}
 	}
 }

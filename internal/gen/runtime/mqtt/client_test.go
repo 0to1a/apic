@@ -166,6 +166,32 @@ func (f *clientFake) subscribe(t *testing.T, c *Client, nc net.Conn, filter stri
 	}
 }
 
+// subscribeHeld is subscribe for a filter that releases held QoS 1 message
+// id: its PUBACK can come before or after the SUBSCRIBE, since the filter is
+// registered before the SUBSCRIBE is sent.
+func (f *clientFake) subscribeHeld(t *testing.T, c *Client, nc net.Conn, filter string, h Handler, id uint16) {
+	t.Helper()
+	res := make(chan error, 1)
+	go func() { res <- c.Subscribe(context.Background(), filter, 1, h) }()
+	for subscribed, acked := false, false; !subscribed || !acked; {
+		switch p := recv(t, nc).(type) {
+		case *Subscribe:
+			send(t, nc, &Suback{PacketID: p.PacketID, ReasonCodes: []ReasonCode{1}})
+			subscribed = true
+		case *Puback:
+			if p.PacketID != id {
+				t.Fatalf("PUBACK %d, want %d", p.PacketID, id)
+			}
+			acked = true
+		default:
+			t.Fatalf("got %#v", p)
+		}
+	}
+	if err := clientErr(t, res); err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+}
+
 func testClientPubSub(t *testing.T, qos byte) {
 	ctx := clientTestCtx(t)
 	b := startBroker(t, BrokerConfig{})
@@ -263,12 +289,9 @@ func TestClient_HeldUntilSubscribe(t *testing.T) {
 	h, got := clientCollect()
 	f.subscribe(t, c, nc, "other", 1, h) // its SUBACK is read after the PUBLISH
 	clientQuiet(t, nc)                   // held, not acked
-	f.subscribe(t, c, nc, "early", 1, h)
+	f.subscribeHeld(t, c, nc, "early", h, 7)
 	if m := clientNext(t, got); m.Topic != "early" {
 		t.Fatalf("got %+v", m)
-	}
-	if a := recvType[*Puback](t, nc); a.PacketID != 7 {
-		t.Fatalf("PUBACK %d", a.PacketID)
 	}
 }
 
@@ -754,12 +777,9 @@ func TestClient_HeldUntilFirstSubscribe(t *testing.T) {
 	time.Sleep(3 * clientHoldUnmatched) // well past the window, counted from Dial
 	clientQuiet(t, nc)                  // still held, not acked
 	h, got := clientCollect()
-	f.subscribe(t, c, nc, "early", 1, h)
+	f.subscribeHeld(t, c, nc, "early", h, 7)
 	if m := clientNext(t, got); m.Topic != "early" {
 		t.Fatalf("got %+v", m)
-	}
-	if a := recvType[*Puback](t, nc); a.PacketID != 7 {
-		t.Fatalf("PUBACK %d", a.PacketID)
 	}
 	// After the first Subscribe plus the window, unmatched ones are acked and dropped.
 	time.Sleep(2 * clientHoldUnmatched)
