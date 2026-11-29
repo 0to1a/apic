@@ -209,7 +209,7 @@ func (c *brokerConn) queueAck(t *ackTicket, p Packet) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t.p = p
-	t.hold--
+	t.dropHold()
 	c.acks = append(c.acks, t)
 	c.flushAcksLocked()
 }
@@ -221,8 +221,16 @@ func (t *ackTicket) release() {
 	}
 	t.c.mu.Lock()
 	defer t.c.mu.Unlock()
-	t.hold--
+	t.dropHold()
 	t.c.flushAcksLocked()
+}
+
+// dropHold drops a hold with c.mu held. At zero the handlers are done, so
+// a QoS 2 id waiting on them can now be saved (settled).
+func (t *ackTicket) dropHold() {
+	if t.hold--; t.hold == 0 {
+		t.c.b.touch()
+	}
 }
 
 // settled reports whether every in-process handler t waits for has returned

@@ -106,7 +106,7 @@ func (c *brokerConn) publish(p *Publish) bool {
 	case 2:
 		if code < 0x80 {
 			s.mu.Lock()
-			if s.conn == c {
+			if s.conn == c && !dup { // a DUP keeps the original's ticket: it settles with the original handlers (R30)
 				s.inbound[p.PacketID] = t // recorded before routing finishes and PUBREC leaves (notes §5.4)
 				c.b.touch()
 			}

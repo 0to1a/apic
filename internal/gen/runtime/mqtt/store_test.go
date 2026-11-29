@@ -366,3 +366,88 @@ func TestStore_PublishRacingClose(t *testing.T) {
 	}
 	expectLocal(t, got, "r", strconv.Itoa(n))
 }
+
+// blockQ subscribes a handler to "q" that blocks until release is closed and
+// returns a channel signalled on each call.
+func blockQ(t *testing.T, b *Broker, release chan struct{}) chan struct{} {
+	t.Helper()
+	entered := make(chan struct{}, 4)
+	if err := b.Subscribe(context.Background(), "q", 2, func(context.Context, *Message) error {
+		entered <- struct{}{}
+		<-release
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return entered
+}
+
+func waitEntered(t *testing.T, entered chan struct{}) {
+	t.Helper()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler not called")
+	}
+}
+
+// TestStore_DupOnNewConnectionMidHandler (R30): a DUP resent on a resumed
+// connection while the original handler still runs does not make the id
+// storable.
+func TestStore_DupOnNewConnectionMidHandler(t *testing.T) {
+	shortStoreDelay(t, time.Hour)
+	dir := t.TempDir()
+	b := startBroker(t, BrokerConfig{DataDir: dir})
+	release := make(chan struct{})
+	entered := blockQ(t, b, release)
+	p, _ := joinSession(t, b, "p", true, 3600)
+	send(t, p, &Publish{Topic: "q", QoS: 2, PacketID: 7, Payload: []byte("once")})
+	waitEntered(t, entered)
+	p, _ = joinSession(t, b, "p", false, 3600) // takes the session over
+	send(t, p, &Publish{Dup: true, Topic: "q", QoS: 2, PacketID: 7, Payload: []byte("once")})
+	recvType[*Pubrec](t, p) // sent at once on the new connection (R23)
+	if err := b.save(true); err != nil {
+		t.Fatal(err)
+	}
+	crashed := t.TempDir()
+	for _, name := range []string{"sessions.json", "inflight.json", "retained.json"} {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(crashed, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(release)
+	b.Close()
+
+	b = startBroker(t, BrokerConfig{DataDir: crashed})
+	h, handled := collect()
+	if err := b.Subscribe(context.Background(), "q", 2, h); err != nil {
+		t.Fatal(err)
+	}
+	p, _ = joinSession(t, b, "p", false, 3600)
+	send(t, p, &Publish{Dup: true, Topic: "q", QoS: 2, PacketID: 7, Payload: []byte("once")})
+	expectLocal(t, handled, "q", "once")
+}
+
+// TestStore_SettledIdIsSaved: once the handler returns, the id is saved
+// without any other change prompting a snapshot.
+func TestStore_SettledIdIsSaved(t *testing.T) {
+	shortStoreDelay(t, 5*time.Millisecond)
+	dir := t.TempDir()
+	b := startBroker(t, BrokerConfig{DataDir: dir})
+	release := make(chan struct{})
+	entered := blockQ(t, b, release)
+	p, _ := joinSession(t, b, "p", true, 3600)
+	send(t, p, &Publish{Topic: "q", QoS: 2, PacketID: 7, Payload: []byte("once")})
+	waitEntered(t, entered)
+	time.Sleep(50 * time.Millisecond) // snapshots exclude the id meanwhile
+	close(release)
+	recvType[*Pubrec](t, p)
+	waitFor(t, "the id in inflight.json", func() bool {
+		data, _ := os.ReadFile(filepath.Join(dir, "inflight.json"))
+		return bytes.Contains(data, []byte(`"Inbound":[7]`))
+	})
+}
