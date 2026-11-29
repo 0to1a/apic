@@ -52,8 +52,17 @@ type flight struct {
 	size     int      // counted in session.held
 }
 
-// size is what a held message counts against the session's byte budget.
-func (d delivery) size() int { return len(d.m.topic) + len(d.m.payload) }
+// size is what a held message counts against the session's byte budget:
+// everything it carries, forwarded properties included (they can make up
+// almost all of a packet).
+func (d delivery) size() int {
+	m := d.m
+	n := len(m.topic) + len(m.payload) + len(m.props.ContentType) + len(m.props.ResponseTopic) + len(m.props.CorrelationData)
+	for _, u := range m.props.UserProperty {
+		n += len(u.Key) + len(u.Value)
+	}
+	return n
+}
 
 // session is the MQTT session of one Client ID (§4.1): its subscriptions,
 // outbound QoS > 0 messages (held and in flight) and inbound QoS 2 packet ids.

@@ -6,6 +6,7 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -693,5 +694,30 @@ func TestRoute_ACLRunsUnlocked(t *testing.T) {
 	expectPub(t, s, "l/x", "x") // shared copy
 	if calls.Load() == 0 || locked.Load() != 0 {
 		t.Fatalf("%d of %d ACL calls ran under routeMu or session.mu", locked.Load(), calls.Load())
+	}
+}
+
+func TestRoute_HeldLimitCountsProperties(t *testing.T) {
+	// 1 MiB budget; each message is ~50 kB of User Property and a 1-byte payload.
+	b := startBroker(t, BrokerConfig{MaxPacketSize: 64 << 10})
+	greedy := joinAs(t, b, "greedy", Properties{}) // reads but never acks
+	sub(t, greedy, Properties{}, SubscribeFilter{Filter: "h", MaximumQoS: 1})
+	p := joinAs(t, b, "p", Properties{})
+	big := strings.Repeat("x", 50000)
+	for range 40 {
+		pub(t, p, &Publish{Topic: "h", QoS: 1, Payload: []byte{1}, Properties: Properties{UserProperty: []UserProperty{{"k", big}}}})
+	}
+	for got := 0; ; got++ {
+		switch pk := recv(t, greedy).(type) {
+		case *Publish:
+			continue
+		case *Disconnect:
+			if pk.ReasonCode != QuotaExceeded || got > 21 {
+				t.Fatalf("DISCONNECT 0x%02X after %d messages, want 0x97 within the 1 MiB budget", byte(pk.ReasonCode), got)
+			}
+			return
+		default:
+			t.Fatalf("got %#v", pk)
+		}
 	}
 }
