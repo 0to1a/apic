@@ -295,6 +295,9 @@ func TestRoute_SubscriptionIdentifier(t *testing.T) {
 	if m := expectPub(t, s, "s/b", "2"); !slices.Equal(m.Properties.SubscriptionIdentifier, []uint32{9}) {
 		t.Fatalf("ids %v after re-subscribe, want [9]", m.Properties.SubscriptionIdentifier)
 	}
+	// A client must not send one on PUBLISH [MQTT-3.3.4-6].
+	send(t, p, &Publish{Topic: "s/c", Properties: Properties{SubscriptionIdentifier: []uint32{1}}})
+	expectDisconnect(t, p, ProtocolErrorCode)
 }
 
 func TestRoute_TopicAlias(t *testing.T) {
@@ -573,9 +576,16 @@ func TestRoute_TakeoverKeepsNewSubscriptions(t *testing.T) {
 	b := startBroker(t, BrokerConfig{})
 	old := joinAs(t, b, "dup", Properties{})
 	sub(t, old, Properties{}, SubscribeFilter{Filter: "k"})
+	b.mu.Lock()
+	oldConn := b.conns["dup"]
+	b.mu.Unlock()
 	nc := joinAs(t, b, "dup", Properties{})
 	sub(t, nc, Properties{}, SubscribeFilter{Filter: "k"})
 	expectDisconnect(t, old, SessionTakenOver)
+	// A packet the old connection was still handling must not touch the new
+	// session's subscriptions, which share its Client ID.
+	oldConn.subscribe(&Subscribe{Filters: []SubscribeFilter{{Filter: "k", NoLocal: true}}})
+	oldConn.unsubscribe(&Unsubscribe{Filters: []string{"k"}})
 	p := joinAs(t, b, "p", Properties{})
 	for i := range 3 {
 		pub(t, p, msg("k", fmt.Sprint(i)))

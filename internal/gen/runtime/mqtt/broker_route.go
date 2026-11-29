@@ -60,6 +60,10 @@ func (c *brokerConn) publish(p *Publish) bool {
 			p.Topic = c.aliases[*a]
 		}
 	}
+	if len(p.Properties.SubscriptionIdentifier) > 0 {
+		c.fail(ProtocolErrorCode, errors.New("Subscription Identifier on PUBLISH from client")) // [MQTT-3.3.4-6]
+		return false
+	}
 	s := c.sess
 	s.mu.Lock()
 	_, dup := s.inbound[p.PacketID]
@@ -237,7 +241,7 @@ func (c *brokerConn) unsubscribe(p *Unsubscribe) {
 		switch {
 		case !validTopicFilter(f):
 			codes[i] = TopicFilterInvalid
-		case !c.b.removeSub(c.sess, f):
+		case c.sess.ended || !c.b.removeSub(c.sess, f): // ended: taken over, the ID's entries are the new session's
 			codes[i] = NoSubscriptionExisted
 		}
 	}
