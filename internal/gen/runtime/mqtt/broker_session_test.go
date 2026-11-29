@@ -115,8 +115,11 @@ func TestSession_Expiry(t *testing.T) {
 	s, _ := joinSession(t, b, "e", true, 1)
 	send(t, s, &Disconnect{})
 	expectClosed(t, s)
-	waitFor(t, "e to go offline", offline(b, "e"))
-	time.Sleep(2 * intervalUnit)
+	waitFor(t, "e to expire", func() bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		return b.sessions["e"] == nil
+	})
 	if _, ack := joinSession(t, b, "e", false, 1); ack.SessionPresent {
 		t.Fatal("Session Present after the session expired")
 	}
@@ -192,4 +195,38 @@ func TestSession_TakeoverResumeGuard(t *testing.T) {
 	pub(t, p, msg("x", "no"))
 	pub(t, p, msg("k", "yes"))
 	expectPub(t, nc, "k", "yes")
+}
+
+func TestSession_ResendWithinQuota(t *testing.T) {
+	b := startBroker(t, BrokerConfig{})
+	s, _ := joinSession(t, b, "s", true, 60)
+	sub(t, s, Properties{}, SubscribeFilter{Filter: "t", MaximumQoS: 1})
+	p := joinAs(t, b, "p", Properties{})
+	pub(t, p, &Publish{Topic: "t", QoS: 1, Payload: []byte("1")})
+	pub(t, p, &Publish{Topic: "t", QoS: 1, Payload: []byte("2")})
+	first, second := recvType[*Publish](t, s), recvType[*Publish](t, s) // never acked
+	s.Close()
+	waitFor(t, "s to go offline", offline(b, "s"))
+	pub(t, p, &Publish{Topic: "t", QoS: 1, Payload: []byte("3")})
+
+	// Receive Maximum 1: one resend at a time, in order, then the queued one.
+	s = dialBroker(t, b)
+	rm := uint16(1)
+	props := expiryProps(60)
+	props.ReceiveMaximum = &rm
+	if ack := connect(t, s, &Connect{ClientID: "s", Properties: props}); !ack.SessionPresent {
+		t.Fatal("Session Present 0 on resume")
+	}
+	for _, want := range []*Publish{first, second} {
+		got := recvType[*Publish](t, s)
+		send(t, s, &Pingreq{}) // nothing else may come before this ack frees the quota
+		recvType[*Pingresp](t, s)
+		ackPub(t, s, got)
+		if !got.Dup || got.PacketID != want.PacketID || string(got.Payload) != string(want.Payload) {
+			t.Fatalf("resent %+v, want DUP of %+v", got, want)
+		}
+	}
+	if got := expectPub(t, s, "t", "3"); got.Dup {
+		t.Fatalf("queued message %+v sent with DUP", got)
+	}
 }
