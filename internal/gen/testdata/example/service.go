@@ -17,4 +17,7 @@ type Service interface {
 	CleanupSessions(ctx context.Context) error
 	// sync-inventory runs every 30s.
 	SyncStock(ctx context.Context) error
+
+	// DevicesByIDTelemetry handles MQTT messages on devices/{id}/telemetry.
+	DevicesByIDTelemetry(ctx context.Context, msg *DevicesByIDTelemetryMessage) error
 }

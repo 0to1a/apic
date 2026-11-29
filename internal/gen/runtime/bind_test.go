@@ -87,3 +87,56 @@ func TestBind_PathRequired(t *testing.T) {
 		t.Fatalf("ID = %q", dst.ID)
 	}
 }
+
+type telemetryMessage struct {
+	ID   string   `topic:"id" json:"-"`
+	Temp float64  `json:"temp"`
+	Note *string  `json:"note"`
+	Tags []string `json:"tags"`
+}
+
+func TestBindMessage(t *testing.T) {
+	var dst telemetryMessage
+	if err := BindMessage(map[string]string{"id": "d1"}, []byte(`{"temp":21.5}`), &dst); err != nil {
+		t.Fatalf("BindMessage: %v", err)
+	}
+	if dst.ID != "d1" || dst.Temp != 21.5 || dst.Note != nil {
+		t.Fatalf("got %+v", dst)
+	}
+
+	for _, payload := range []string{`{"note":"x"}`, ``} {
+		err := BindMessage(nil, []byte(payload), &telemetryMessage{})
+		st, ok := err.(*Status)
+		if !ok || st.Code != InvalidArgument {
+			t.Fatalf("payload %q: expected InvalidArgument, got %v", payload, err)
+		}
+		if _, ok := st.Details["body.temp"]; !ok {
+			t.Fatalf("payload %q: expected body.temp in details, got %v", payload, st.Details)
+		}
+		if _, ok := st.Details["topic.id"]; !ok {
+			t.Fatalf("payload %q: expected topic.id in details, got %v", payload, st.Details)
+		}
+	}
+
+	err := BindMessage(nil, []byte(`{"temp":`), &telemetryMessage{})
+	if st, ok := err.(*Status); !ok || st.Code != InvalidArgument {
+		t.Fatalf("invalid JSON: expected InvalidArgument, got %v", err)
+	}
+}
+
+func TestTopicParamsAndBuildTopic(t *testing.T) {
+	got := topicParams("devices/{id}/x/{part}", "devices/42/x/a b")
+	if len(got) != 2 || got["id"] != "42" || got["part"] != "a b" {
+		t.Fatalf("topicParams = %v", got)
+	}
+	topic, err := buildTopic("devices/{id}/command", map[string]string{"id": "42"})
+	if err != nil || topic != "devices/42/command" {
+		t.Fatalf("buildTopic = %q, %v", topic, err)
+	}
+	for _, bad := range []string{"", "a/b", "+", "a#"} {
+		_, err := buildTopic("devices/{id}/command", map[string]string{"id": bad})
+		if st, ok := err.(*Status); !ok || st.Code != InvalidArgument {
+			t.Fatalf("buildTopic(%q): expected InvalidArgument, got %v", bad, err)
+		}
+	}
+}

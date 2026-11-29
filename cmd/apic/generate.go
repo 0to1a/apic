@@ -88,6 +88,25 @@ func tsPath(dir string, c *contract.Contract) string {
 	return filepath.Join(dir, c.TS)
 }
 
+// generateGo runs gen.Generate, passing the output package's import path
+// only when the contract has mqtt topics (gen/mqtt.go imports gen/mqtt), so
+// contracts without them keep working outside a Go module.
+func generateGo(dir, out string, resolved *ir.ContractIR, stderr io.Writer) (map[string][]byte, error) {
+	importPath := ""
+	if len(resolved.MQTTSubscribe) > 0 || len(resolved.MQTTPublish) > 0 {
+		var err error
+		if importPath, err = genImportPath(dir, out); err != nil {
+			return nil, fmt.Errorf("mqtt: %w", err)
+		}
+	}
+	files, err := gen.Generate(resolved, importPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "generate: %v\n", err)
+		return nil, fmt.Errorf("generate failed")
+	}
+	return files, nil
+}
+
 // runGenerate implements `apic generate`: parse, validate, resolve, then
 // write the generated package to the contract's out directory.
 func runGenerate(dir string, stubs bool, stdout, stderr io.Writer) error {
@@ -96,18 +115,18 @@ func runGenerate(dir string, stubs bool, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	files, err := gen.Generate(resolved)
-	if err != nil {
-		fmt.Fprintf(stderr, "generate: %v\n", err)
-		return fmt.Errorf("generate failed")
-	}
-
 	out := outDir(dir, c)
-	if err := os.MkdirAll(out, 0o755); err != nil {
+	files, err := generateGo(dir, out, resolved, stderr)
+	if err != nil {
 		return err
 	}
+
 	for name, content := range files {
-		if err := os.WriteFile(filepath.Join(out, name), content, 0o644); err != nil {
+		path := filepath.Join(out, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(path, content, 0o644); err != nil {
 			return err
 		}
 	}
