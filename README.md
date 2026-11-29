@@ -313,8 +313,8 @@ queued silently.
 |---|---|
 | `MQTTConfig` | Mode and settings, see below. |
 | `OpenMQTT(ctx, cfg, opts...)` | Starts the embedded broker or connects to the external one. Errors go to the `gen.WithLogger` logger. |
-| `RunMQTT(ctx, m, svc, opts...)` | Subscribes `svc` to every `subscribe:` topic and blocks until `ctx` is done. Call it once per `*MQTT`. |
-| `(*MQTT).Close()` | Stops the embedded broker (saving `DataDir`) or disconnects from the external one. |
+| `RunMQTT(ctx, m, svc, opts...)` | Subscribes `svc` to every `subscribe:` topic and blocks until `ctx` is done. Call it once per `*MQTT`, right after `OpenMQTT`. A refused subscription is logged and returned. |
+| `(*MQTT).Close()` | Stops the embedded broker (saving `DataDir`) or disconnects from the external one. It waits for running handlers to return; their `ctx` is not cancelled, so a handler can't observe the shutdown and should not block for long. |
 | `MQTTUser`, `MQTTACLRule` | Static user ledger for the embedded broker: `{Username, Password, Rules: []MQTTACLRule{{Filter, Read, Write}}}`; no rules = all topics. |
 | `MQTTWill` | The app's will message in external mode: `{Topic, Payload, QoS, Retain, Delay}`. |
 
@@ -326,14 +326,14 @@ external broker as a client.
 |---|---|---|
 | `Listen` | embedded | TCP listen address. Default `127.0.0.1:1883`; `""` with `Unix` set = unix socket only. |
 | `Unix` | embedded | Unix socket path, optional. |
-| `TLS` | both | Listener TLS (embedded) or connection TLS (external). |
+| `TLS` | both | Listener TLS (embedded) or connection TLS (external; needs a `tls://` or `mqtts://` URL, `OpenMQTT` fails with `tcp://`). |
 | `Auth` | embedded | `func(clientID, username string, password []byte) bool`. |
 | `ACL` | embedded | `func(clientID, username, topic string, write bool) bool`, checked on top of any `Users` rules; nil = no extra check. |
 | `Users` | embedded | `[]MQTTUser`, an alternative to `Auth`/`ACL`. |
 | `AllowAll` | embedded | Required to listen on a non-loopback address without `Auth` or `Users`. |
 | `DataDir` | embedded | `""` = in memory; set = persist sessions and retained messages. |
 | `ClientID`, `Username`, `Password` | external | `ClientID` `""` = `<service>-<8 hex>` with a clean start. |
-| `SessionExpiry` | external | `0` = clean start. With a fixed `ClientID`, a persistent session: the broker queues QoS ≥1 messages while the app restarts. Ignored when `ClientID` is `""`. Give each replica its own `ClientID`. |
+| `SessionExpiry` | external | `0` = clean start. With a fixed `ClientID`, a persistent session: the broker queues QoS ≥1 messages while the app restarts. They are held, unacknowledged, until `RunMQTT` subscribes (and 5 s more for its other subscriptions), so start `RunMQTT` right after `OpenMQTT`: while they wait they hold up other messages. Ignored when `ClientID` is `""`. Give each replica its own `ClientID`. |
 | `Will` | external | `*MQTTWill`, optional. |
 
 Switching between the modes is one environment variable:
@@ -360,7 +360,10 @@ Delivery:
   `Service`. A message can arrive twice (also at QoS 2, after an embedded
   broker crash, see `DataDir` below), so make handlers idempotent.
 - Messages on one concrete topic (`devices/42/telemetry`) are handled in order;
-  different topics run in parallel on a fixed worker pool.
+  different topics run in parallel on a fixed worker pool. Handlers that fall
+  behind lose QoS 0 messages, never QoS ≥1 ones: beyond 64 queued per worker
+  (external mode) or 64 MiB queued in all (embedded mode), QoS 0 messages are
+  dropped, logged once per episode, rather than slowing the connection.
 - **Every replica receives every message**, like crons. `RunMQTT` does not use
   shared subscriptions, so with several replicas behind one external broker,
   each one handles each message. Deduplicate in the handler if that matters.
@@ -383,8 +386,11 @@ Embedded security defaults:
 - Listens on `127.0.0.1:1883` unless `Listen` says otherwise.
 - `OpenMQTT` refuses a non-loopback `Listen` without `Auth` or `Users` unless
   `AllowAll: true`.
-- Packets are limited to 1 MiB, clients to 10,000, and each client's outbound
-  queue to 1,000 messages.
+- Packets are limited to 1 MiB, clients to 10,000, each client's outbound
+  queue to 1,000 messages, sessions (connected or offline) to 10,000 (a new
+  persistent session over that is refused), and retained topics to 100,000
+  (over that a new retained topic is still delivered live but not stored).
+  These limits are not configurable through `MQTTConfig`.
 
 With `DataDir`, sessions, subscriptions, in-flight QoS ≥1 messages and retained
 messages are saved as JSON snapshots (atomic write + rename), at most once per
@@ -394,7 +400,7 @@ in-process handlers return, so after a crash (not a graceful `Close`) a copy
 resent by its publisher can reach the app's handler again: delivery to your
 `Service` is at-least-once across crashes, even at QoS 2.
 
-`gen/mqtt/` belongs to apic: it is about 5,000 lines of generated, stdlib-only
+`gen/mqtt/` belongs to apic: it is about 5,300 lines of generated, stdlib-only
 Go, and `apic generate` deletes its generated files (and the directory, if
 nothing else is in it) when you remove the `mqtt:` block; `apic diff` checks it
 too. Because `gen/mqtt.go` imports `<module>/gen/mqtt`, a contract with `mqtt:`
