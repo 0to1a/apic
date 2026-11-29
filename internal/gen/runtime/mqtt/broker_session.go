@@ -8,7 +8,13 @@ import (
 const (
 	topicAliasMax    = 10  // inbound Topic Aliases held per connection, advertised in CONNACK (notes §1.3)
 	brokerReceiveMax = 100 // inbound QoS > 0 PUBLISHes awaiting our ack, advertised in CONNACK (§4.9)
-	heldPerQueued    = 100 // QoS > 0 messages a session holds per MaxQueued before dropping the newest (notes §9)
+	// Unacknowledged QoS > 0 messages (held and in flight) one session may
+	// accumulate, by count per MaxQueued and by bytes per Maximum Packet Size
+	// (default 16 MiB). A connected client over either limit is disconnected
+	// with 0x97 (notes §9): one that reads but never acks would otherwise
+	// grow its session without bound.
+	heldPerQueued    = 100
+	heldPerMaxPacket = 16
 )
 
 // timeNow is the clock for Message Expiry; tests replace it.
@@ -43,7 +49,11 @@ type flight struct {
 	seq      uint64   // send order: resend in this order on resume (§4.6), never by packet id
 	pub      *Publish // as first sent; resend a copy with DUP = 1 [MQTT-3.3.1-1]
 	released bool     // QoS 2: PUBREC received and PUBREL sent; resend PUBREL, not PUBLISH [MQTT-4.3.3-6]
+	size     int      // counted in session.held
 }
+
+// size is what a held message counts against the session's byte budget.
+func (d delivery) size() int { return len(d.m.topic) + len(d.m.payload) }
 
 // session is the MQTT session of one Client ID (§4.1): its subscriptions,
 // outbound QoS > 0 messages (held and in flight) and inbound QoS 2 packet ids.
@@ -52,8 +62,8 @@ type flight struct {
 //
 // For now a session lives exactly as long as its connection; Task 6 adds
 // Session Expiry, resume (resend inflight in seq order, then pump) and an
-// in-process subscriber, which delivers through the same deliver/pump path
-// with a Handler in place of conn.
+// in-process subscriber, which goes through the same push/drain/deliver/pump
+// path with a Handler in place of conn.
 type session struct {
 	b    *Broker
 	id   string
@@ -64,7 +74,10 @@ type session struct {
 	ended   bool                // removed from routing; takes no new subscriptions
 
 	mu       sync.Mutex
+	inbox    []delivery         // routed, read permission not yet checked; see drain
+	draining bool               // a goroutine is in drain
 	pending  []delivery         // QoS > 0 waiting for send quota, FIFO
+	held     int                // bytes of QoS > 0 messages pending or in flight
 	inflight map[uint16]*flight // outbound, by packet id
 	seq      uint64
 	lastID   uint16
@@ -90,28 +103,83 @@ func newSession(b *Broker, c *brokerConn) *session {
 	}
 }
 
-// deliver queues d for the client without blocking. QoS 0 goes straight to
-// the connection and is dropped when its queue is full; QoS > 0 waits in
-// pending until the send quota allows it.
-func (s *session) deliver(d delivery) {
+// push appends d to the inbox. Routing calls it under b.routeMu, which fixes
+// the delivery order, and calls drain once the lock is released.
+func (s *session) push(d delivery) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.inbox = append(s.inbox, d)
+	s.mu.Unlock()
+}
+
+// drain checks read permission for each inbox entry, in order and with no
+// lock held (the ACL is user code), and delivers the permitted ones. Read
+// permission is re-checked per delivered topic because the subscribe-time
+// check lets rule "a/+" admit filter "a/#" (notes §8.1). One goroutine drains
+// at a time; others only push, and the drainer picks up what they pushed.
+func (s *session) drain() {
+	s.mu.Lock()
+	if s.draining {
+		s.mu.Unlock()
+		return
+	}
+	s.draining = true
+	over := false
+	for len(s.inbox) > 0 {
+		d := s.inbox[0]
+		s.inbox[0] = delivery{}
+		s.inbox = s.inbox[1:]
+		s.mu.Unlock()
+		ok := s.conn.allowed(d.m.topic, false)
+		s.mu.Lock()
+		if ok {
+			_, o := s.deliverLocked(d)
+			over = over || o
+		}
+	}
+	s.draining = false
+	s.mu.Unlock()
+	s.logOver(over)
+}
+
+// deliver queues d for the client without blocking and reports whether it
+// was accepted (see deliverLocked).
+func (s *session) deliver(d delivery) bool {
+	s.mu.Lock()
+	ok, over := s.deliverLocked(d)
+	s.mu.Unlock()
+	s.logOver(over)
+	return ok
+}
+
+// deliverLocked queues d with s.mu held. QoS 0 goes straight to the
+// connection and is refused when its queue is full. QoS > 0 waits in pending
+// until the send quota allows it; over the held limits it is refused and the
+// client is disconnected with 0x97 (over reports that).
+func (s *session) deliverLocked(d delivery) (ok, over bool) {
 	if d.qos == 0 {
 		if p := s.packet(d, 0); p != nil && !s.conn.enqueue(p) {
 			s.dropped++
+			return false, false
 		}
-		return
+		return true, false
 	}
-	// shortcut: a count cap, not a byte budget (notes §9); a stuck connection
-	// is dropped by writeTimeout anyway. Revisit for offline sessions (Task 6).
-	if len(s.pending) >= s.b.cfg.MaxQueued*heldPerQueued {
-		if s.dropped++; s.dropped == 1 {
-			s.b.log.Printf("mqtt: client %q: %d messages held, dropping new ones", s.id, len(s.pending))
-		}
-		return
+	if len(s.pending) >= s.b.cfg.MaxQueued*heldPerQueued || s.held+d.size() > heldPerMaxPacket*int(s.b.cfg.MaxPacketSize) {
+		s.dropped++
+		// Task 6: an offline session drops instead. over is true only for the
+		// packet that starts the disconnect.
+		return false, s.conn.enqueue(&Disconnect{ReasonCode: QuotaExceeded})
 	}
+	s.held += d.size()
 	s.pending = append(s.pending, d)
 	s.pump()
+	return true, false
+}
+
+// logOver logs a held-limit disconnect; called without s.mu (Logger is user code).
+func (s *session) logOver(over bool) {
+	if over {
+		s.b.log.Printf("mqtt: client %q: too many unacknowledged messages, disconnecting with 0x97", s.id)
+	}
 }
 
 // pump sends pending messages while there is send quota [MQTT-4.9.0-2].
@@ -123,10 +191,11 @@ func (s *session) pump() {
 		s.pending = s.pending[1:]
 		p := s.packet(d, s.newID())
 		if p == nil {
+			s.held -= d.size()
 			continue
 		}
 		s.seq++
-		s.inflight[p.PacketID] = &flight{seq: s.seq, pub: p}
+		s.inflight[p.PacketID] = &flight{seq: s.seq, pub: p, size: d.size()}
 		s.quota--
 		s.conn.enqueue(p) // if the connection is closing, it stays in flight for resume
 	}
@@ -198,9 +267,11 @@ func (s *session) acked(p Packet) {
 		}
 		id, qos = p.PacketID, 2
 	}
-	if f := s.inflight[id]; f == nil || f.pub.QoS != qos {
+	f := s.inflight[id]
+	if f == nil || f.pub.QoS != qos {
 		return // unknown PUBACK or PUBCOMP: ignore (notes §11)
 	}
+	s.held -= f.size
 	delete(s.inflight, id)
 	s.quota++
 	s.pump()

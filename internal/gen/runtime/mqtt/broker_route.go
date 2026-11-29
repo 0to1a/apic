@@ -108,6 +108,8 @@ func newMessage(p *Publish, from string) *message {
 		CorrelationData:        p.Properties.CorrelationData,
 		UserProperty:           p.Properties.UserProperty,
 	}}
+	// An interval of 0 is taken literally: the message has expired on arrival,
+	// so it is never sent to anyone (it still replaces or clears a retained one).
 	if e := p.Properties.MessageExpiryInterval; e != nil {
 		m.expiry = timeNow().Add(time.Duration(*e) * time.Second)
 	}
@@ -115,13 +117,15 @@ func newMessage(p *Publish, from string) *message {
 }
 
 // publish routes m to every matching subscription and returns how many
-// sessions it was given to. It never blocks on a client: deliver only appends
-// to session state and enqueues. Holding routeMu across delivery keeps each
-// publisher's messages in order [MQTT-4.6.0-5] and orders retained messages
-// sent on subscribe before later live ones (notes §7.3).
+// sessions it was given to (a session refusing it on the read re-check still
+// counts). Matching, merging and the shared-member order are decided under
+// routeMu, and non-shared deliveries are appended to their sessions' inboxes
+// there, which fixes their order: each publisher's in sequence
+// [MQTT-4.6.0-5], retained-on-subscribe before later live ones (notes §7.3).
+// The read ACL check and delivery run after routeMu is released, so no user
+// callback runs under a broker lock and nothing blocks on a client.
 func (b *Broker) publish(m *message) int {
 	b.routeMu.Lock()
-	defer b.routeMu.Unlock()
 	if m.retain {
 		if len(m.payload) == 0 {
 			delete(b.retained, m.topic) // [MQTT-3.3.1-6/7]
@@ -149,15 +153,31 @@ func (b *Broker) publish(m *message) int {
 			d.subIDs = append(d.subIDs, sub.id)
 		}
 	}
-	n := 0
 	for s, d := range merged {
-		n += s.offer(*d)
+		s.push(*d)
 	}
-	for _, g := range match.shared { // one member per group, round-robin (§4.8.2)
+	// Shared groups: members in round-robin order from this message's turn.
+	groups := make([][]subscription, len(match.shared))
+	for i, g := range match.shared {
 		sg := b.shares[sharePrefix+g.group+"/"+g.filter]
-		sub := g.members[sg.next%len(g.members)].val
+		for j := range g.members {
+			groups[i] = append(groups[i], g.members[(sg.next+j)%len(g.members)].val)
+		}
 		sg.next++
-		n += sub.s.offer(sub.delivery(m, m.retain))
+	}
+	b.routeMu.Unlock()
+
+	for s := range merged {
+		s.drain()
+	}
+	n := len(merged)
+	for _, members := range groups {
+		for _, sub := range members { // exactly one member: the first that may read it and accepts it (§4.8.2)
+			if sub.s.conn.allowed(m.topic, false) && sub.s.deliver(sub.delivery(m, m.retain)) {
+				n++
+				break
+			}
+		}
 	}
 	return n
 }
@@ -172,17 +192,6 @@ func (sub subscription) delivery(m *message, retain bool) delivery {
 	return d
 }
 
-// offer delivers d if the session may read its topic and reports 1 if so.
-// Read permission is checked per delivered topic: the subscribe-time check
-// alone would let rule "a/+" admit filter "a/#" (notes §8.1).
-func (s *session) offer(d delivery) int {
-	if !s.conn.allowed(d.m.topic, false) {
-		return 0
-	}
-	s.deliver(d)
-	return 1
-}
-
 // subscribe handles SUBSCRIBE: one reason code per filter, in order
 // [MQTT-3.8.4-6], then the retained messages each new subscription gets per
 // its Retain Handling (§3.3.1.3).
@@ -192,7 +201,7 @@ func (c *brokerConn) subscribe(p *Subscribe) {
 		subID = ids[0]
 	}
 	codes := make([]ReasonCode, len(p.Filters))
-	for i, f := range p.Filters { // user ACL callbacks run outside routeMu
+	for i, f := range p.Filters { // the user ACL callback runs outside routeMu
 		switch {
 		case !validTopicFilter(f.Filter):
 			codes[i] = TopicFilterInvalid
@@ -204,7 +213,6 @@ func (c *brokerConn) subscribe(p *Subscribe) {
 	}
 	b := c.b
 	b.routeMu.Lock()
-	defer b.routeMu.Unlock()
 	var retained []delivery
 	for i, f := range p.Filters {
 		if codes[i] >= 0x80 || c.sess.ended {
@@ -226,10 +234,15 @@ func (c *brokerConn) subscribe(p *Subscribe) {
 			}
 		}
 	}
+	// SUBACK first, then the retained messages: queued under routeMu, before
+	// any live message can match the new subscriptions; read permission is
+	// checked by drain, after the lock.
 	c.enqueue(&Suback{PacketID: p.PacketID, ReasonCodes: codes})
 	for _, d := range retained {
-		c.sess.offer(d)
+		c.sess.push(d)
 	}
+	b.routeMu.Unlock()
+	c.sess.drain()
 }
 
 // unsubscribe handles UNSUBSCRIBE: one reason code per filter [MQTT-3.11.3-1].

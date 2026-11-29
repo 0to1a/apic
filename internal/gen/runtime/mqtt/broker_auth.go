@@ -36,7 +36,7 @@ func (b *Broker) login(clientID, username string, password []byte) (bool, *User)
 //
 // A subscribe filter is matched against rule filters as if it were a topic
 // name, so rule "a/+" admits filter "a/#"; that is only early feedback, as
-// read permission is re-checked per delivered topic (session.offer).
+// read permission is re-checked per delivered topic (session.drain, and before a shared pick).
 func (c *brokerConn) allowed(topic string, write bool) bool {
 	_, topic, _ = splitShare(topic)
 	if u := c.user; u != nil && len(u.Rules) > 0 && !slices.ContainsFunc(u.Rules, func(r ACLRule) bool {

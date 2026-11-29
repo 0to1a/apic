@@ -12,9 +12,13 @@ import (
 
 // BrokerConfig configures an embedded MQTT 5 broker.
 type BrokerConfig struct {
-	Listen        string      // "" with Unix != "" → unix only; default "127.0.0.1:1883" when both empty
-	Unix          string      // unix socket path, optional
-	TLS           *tls.Config // non-nil → TCP listener speaks TLS
+	Listen string      // "" with Unix != "" → unix only; default "127.0.0.1:1883" when both empty
+	Unix   string      // unix socket path, optional
+	TLS    *tls.Config // non-nil → TCP listener speaks TLS
+	// Auth and ACL are called from connection goroutines, ACL once per
+	// subscriber per delivered message (the read re-check). They must be
+	// fast, safe for concurrent use and must not call Broker methods; no
+	// broker lock is held while they run. A panic counts as a refusal.
 	Auth          func(clientID, username string, password []byte) bool
 	ACL           func(clientID, username, topic string, write bool) bool
 	Users         []User
@@ -55,7 +59,8 @@ type Broker struct {
 	down    chan struct{}          // closed when Close has finished
 
 	// Routing state. Lock order: b.mu, then routeMu, then session.mu, then
-	// brokerConn.mu; nothing under routeMu blocks on a client.
+	// brokerConn.mu. Nothing under routeMu or session.mu blocks on a client
+	// or calls user code (Auth, ACL, Logger).
 	routeMu  sync.Mutex
 	subs     subtree[subscription]
 	retained map[string]*message    // by topic

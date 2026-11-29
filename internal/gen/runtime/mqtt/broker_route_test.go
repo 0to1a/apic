@@ -592,3 +592,106 @@ func TestRoute_TakeoverKeepsNewSubscriptions(t *testing.T) {
 		expectPub(t, nc, "k", fmt.Sprint(i))
 	}
 }
+
+func TestRoute_HeldLimitDisconnects(t *testing.T) {
+	// Held budget: heldPerMaxPacket × 64 KiB = 1 MiB of unacknowledged messages.
+	b := startBroker(t, BrokerConfig{MaxPacketSize: 64 << 10})
+	greedy := joinAs(t, b, "greedy", Properties{}) // reads but never acks
+	sub(t, greedy, Properties{}, SubscribeFilter{Filter: "h", MaximumQoS: 1})
+	good := joinAs(t, b, "good", Properties{})
+	sub(t, good, Properties{}, SubscribeFilter{Filter: "h", MaximumQoS: 1})
+	goodGot := make(chan byte, 100)
+	go func() { // acks as it reads
+		for {
+			pk, err := ReadPacket(good, 0)
+			if err != nil {
+				close(goodGot)
+				return
+			}
+			m := pk.(*Publish)
+			WritePacket(good, &Puback{PacketID: m.PacketID})
+			goodGot <- m.Payload[0]
+		}
+	}()
+	p := joinAs(t, b, "p", Properties{})
+	payload := make([]byte, 60000)
+	const n = 20
+	for i := range n {
+		payload[0] = byte(i)
+		pub(t, p, &Publish{Topic: "h", QoS: 1, Payload: bytes.Clone(payload)})
+	}
+	got := 0
+	for {
+		pk := recv(t, greedy)
+		if _, ok := pk.(*Publish); ok {
+			got++
+			continue
+		}
+		if d, ok := pk.(*Disconnect); !ok || d.ReasonCode != QuotaExceeded {
+			t.Fatalf("got %#v after %d messages, want DISCONNECT 0x97", pk, got)
+		}
+		break
+	}
+	// Packets still queued behind the DISCONNECT are not written, so fewer may arrive.
+	if limit := heldPerMaxPacket * (64 << 10) / 60001; got == 0 || got > limit {
+		t.Fatalf("greedy got %d messages before 0x97, want 1..%d", got, limit)
+	}
+	for i := range n {
+		if m, ok := <-goodGot; !ok || m != byte(i) {
+			t.Fatalf("good subscriber got message %d (open %v), want %d", m, ok, i)
+		}
+	}
+}
+
+func TestRoute_SharedSubSkipsRefusingMember(t *testing.T) {
+	b := startBroker(t, BrokerConfig{ACL: func(clientID, username, topic string, write bool) bool {
+		return write || clientID != "m0" || topic != "t/secret" // m0 may subscribe to t/+ but not read t/secret
+	}})
+	m0 := joinAs(t, b, "m0", Properties{})
+	sub(t, m0, Properties{}, SubscribeFilter{Filter: "$share/g/t/+"})
+	m1 := joinAs(t, b, "m1", Properties{})
+	sub(t, m1, Properties{}, SubscribeFilter{Filter: "$share/g/t/+"})
+	p := joinAs(t, b, "p", Properties{})
+	for i := range 4 {
+		pub(t, p, msg("t/secret", strconv.Itoa(i)))
+	}
+	for i := range 4 {
+		expectPub(t, m1, "t/secret", strconv.Itoa(i))
+	}
+}
+
+func TestRoute_ACLRunsUnlocked(t *testing.T) {
+	var b *Broker
+	var calls, locked atomic.Int32
+	b = startBroker(t, BrokerConfig{ACL: func(clientID, username, topic string, write bool) bool {
+		calls.Add(1)
+		// No other client is active while this test's ACL runs, so a held lock is ours.
+		if !b.routeMu.TryLock() {
+			locked.Add(1)
+			return true
+		}
+		b.routeMu.Unlock()
+		b.mu.Lock()
+		c := b.conns[clientID]
+		b.mu.Unlock()
+		if c != nil && c.sess != nil {
+			if !c.sess.mu.TryLock() {
+				locked.Add(1)
+				return true
+			}
+			c.sess.mu.Unlock()
+		}
+		return true
+	}})
+	p := joinAs(t, b, "p", Properties{})
+	pub(t, p, &Publish{Topic: "l/r", QoS: 1, Retain: true, Payload: []byte("r")})
+	s := joinAs(t, b, "s", Properties{})
+	sub(t, s, Properties{}, SubscribeFilter{Filter: "l/#", MaximumQoS: 1}, SubscribeFilter{Filter: "$share/g/l/#"})
+	expectPub(t, s, "l/r", "r") // retained, read check
+	pub(t, p, &Publish{Topic: "l/x", QoS: 1, Payload: []byte("x")})
+	expectPub(t, s, "l/x", "x")
+	expectPub(t, s, "l/x", "x") // shared copy
+	if calls.Load() == 0 || locked.Load() != 0 {
+		t.Fatalf("%d of %d ACL calls ran under routeMu or session.mu", locked.Load(), calls.Load())
+	}
+}
