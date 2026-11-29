@@ -68,8 +68,8 @@ func TestSession_Resume(t *testing.T) {
 	s.Close()
 	waitFor(t, "s to go offline", offline(b, "s"))
 
-	pub(t, p, &Publish{Topic: "r/4", QoS: 1, Payload: []byte("d")}) // while away
 	pub(t, p, &Publish{Topic: "r/0", Payload: []byte("qos0")})      // QoS 0 is not queued offline
+	pub(t, p, &Publish{Topic: "r/4", QoS: 1, Payload: []byte("d")}) // while away; its PUBACK means r/0 was routed too
 
 	s, ack = joinSession(t, b, "s", false, 60)
 	if !ack.SessionPresent {
