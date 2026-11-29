@@ -11,7 +11,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/0to1a/apic/internal/gen"
 	"github.com/0to1a/apic/internal/gents"
 )
 
@@ -35,12 +34,11 @@ func runDiff(dir string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	files, err := gen.Generate(resolved)
-	if err != nil {
-		fmt.Fprintf(stderr, "generate: %v\n", err)
-		return fmt.Errorf("generate failed")
-	}
 	out := outDir(dir, c)
+	files, err := generateGo(dir, out, resolved, stderr)
+	if err != nil {
+		return err
+	}
 
 	var names []string
 	for name := range files {
@@ -70,6 +68,14 @@ func runDiff(dir string, stdout, stderr io.Writer) error {
 		for _, e := range entries {
 			if !e.IsDir() && strings.HasSuffix(e.Name(), ".go") && !produced[e.Name()] {
 				diffs = append(diffs, filepath.Join(out, e.Name())+" (stale, no longer generated)")
+			}
+		}
+	}
+
+	if entries, readErr := os.ReadDir(filepath.Join(out, "mqtt")); readErr == nil {
+		for _, e := range entries {
+			if _, ok := files["mqtt/"+e.Name()]; !ok && e.Type().IsRegular() && strings.HasSuffix(e.Name(), ".go") {
+				diffs = append(diffs, filepath.Join(out, "mqtt", e.Name())+" (stale, no longer generated)")
 			}
 		}
 	}

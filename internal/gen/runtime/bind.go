@@ -119,3 +119,68 @@ func setStringField(fv reflect.Value, s string) {
 		fv.Set(target.Addr())
 	}
 }
+
+// BindMessage decodes an MQTT message into dst, a pointer to a generated
+// message struct: the JSON payload (empty = `{}`) fills the `json:"name"`
+// fields and params fills the `topic:"name"` ones. Required fields follow the
+// same convention as Bind and are reported as topic.<name> / body.<name>.
+func BindMessage(params map[string]string, payload []byte, dst any) error {
+	if len(payload) > 0 {
+		if err := json.Unmarshal(payload, dst); err != nil {
+			return Errorf(InvalidArgument, "invalid JSON payload: %v", err)
+		}
+	}
+
+	v := reflect.ValueOf(dst).Elem()
+	t := v.Type()
+	missing := map[string]any{}
+	for i := 0; i < t.NumField(); i++ {
+		field, fv := t.Field(i), v.Field(i)
+		key := ""
+		if name := field.Tag.Get("topic"); name != "" {
+			setStringField(fv, params[name])
+			key = "topic." + name
+		} else if jsonTag := field.Tag.Get("json"); jsonTag != "" && jsonTag != "-" {
+			key = "body." + strings.Split(jsonTag, ",")[0]
+		}
+		if key != "" && isRequired(fv) && fv.IsZero() {
+			missing[key] = "required"
+		}
+	}
+	if len(missing) > 0 {
+		return Errorf(InvalidArgument, "missing required fields").WithDetails(missing)
+	}
+	return nil
+}
+
+// topicParams reads each {name} level of pattern from topic, a concrete
+// topic matched by pattern's filter. A level topic doesn't have is left out,
+// so BindMessage reports it as a missing topic.<name>.
+func topicParams(pattern, topic string) map[string]string {
+	params := map[string]string{}
+	levels := strings.Split(topic, "/")
+	for i, l := range strings.Split(pattern, "/") {
+		if strings.HasPrefix(l, "{") && i < len(levels) {
+			params[l[1:len(l)-1]] = levels[i]
+		}
+	}
+	return params
+}
+
+// buildTopic substitutes each {name} level of pattern with params[name]. A
+// value that is empty or contains '/', '+' or '#' would change the topic's
+// levels or turn it into a filter, so it is rejected with InvalidArgument.
+func buildTopic(pattern string, params map[string]string) (string, error) {
+	levels := strings.Split(pattern, "/")
+	for i, l := range levels {
+		if strings.HasPrefix(l, "{") {
+			name := l[1 : len(l)-1]
+			v := params[name]
+			if v == "" || strings.ContainsAny(v, "/+#") {
+				return "", Errorf(InvalidArgument, "invalid topic parameter %s: %q", name, v)
+			}
+			levels[i] = v
+		}
+	}
+	return strings.Join(levels, "/"), nil
+}

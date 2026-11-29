@@ -89,7 +89,7 @@ func writeStubs(dir, out string, resolved *ir.ContractIR, stdout io.Writer) erro
 	// "context" is only used inside per-route and per-cron method bodies, so a contract
 	// with a group but zero routes at all (a genuinely degenerate case)
 	// would otherwise leave it unused and fail to compile.
-	if len(resolved.Routes) > 0 || len(resolved.Crons) > 0 {
+	if len(resolved.Routes) > 0 || len(resolved.Crons) > 0 || len(resolved.MQTTSubscribe) > 0 {
 		fmt.Fprintf(&b, "import (\n\t\"context\"\n\n\t%q\n)\n\n", importPath)
 	} else {
 		fmt.Fprintf(&b, "import (\n\t%q\n)\n\n", importPath)
@@ -111,6 +111,11 @@ func writeStubs(dir, out string, resolved *ir.ContractIR, stdout io.Writer) erro
 	for _, cr := range resolved.Crons {
 		fmt.Fprintf(&b, "func (serviceImpl) %s(ctx context.Context) error {\n\treturn %s.Errorf(%s.Unimplemented, %q)\n}\n\n",
 			cr.MethodName, pkgName, pkgName, "TODO: implement "+cr.MethodName)
+	}
+
+	for _, m := range resolved.MQTTSubscribe {
+		fmt.Fprintf(&b, "func (serviceImpl) %s(ctx context.Context, msg *%s.%s) error {\n\treturn %s.Errorf(%s.Unimplemented, %q)\n}\n\n",
+			m.MethodName, pkgName, m.Message.Name, pkgName, pkgName, "TODO: implement "+m.MethodName)
 	}
 
 	formatted, err := format.Source([]byte(b.String()))

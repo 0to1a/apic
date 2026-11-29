@@ -14,6 +14,10 @@ import (
 
 var update = flag.Bool("update", false, "write golden files instead of comparing against them")
 
+// testImportPath is the import path of the gen/ package inside the module
+// writeModule creates.
+const testImportPath = "example.com/testapp/gen"
+
 func generateExample(t *testing.T) map[string][]byte {
 	t.Helper()
 	data, err := os.ReadFile("testdata/example.yaml")
@@ -31,7 +35,7 @@ func generateExample(t *testing.T) map[string][]byte {
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
-	files, err := Generate(resolved)
+	files, err := Generate(resolved, testImportPath)
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
@@ -51,7 +55,7 @@ func generateYAML(t *testing.T, doc string) map[string][]byte {
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
-	files, err := Generate(resolved)
+	files, err := Generate(resolved, testImportPath)
 	if err != nil {
 		t.Fatalf("Generate: %v", err)
 	}
@@ -68,7 +72,11 @@ func writeModule(t *testing.T, files map[string][]byte) string {
 		t.Fatal(err)
 	}
 	for name, content := range files {
-		if err := os.WriteFile(filepath.Join(genDir, name), content, 0o644); err != nil {
+		path := filepath.Join(genDir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, content, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -90,6 +98,9 @@ func TestGenerate_Golden(t *testing.T) {
 			t.Fatal(err)
 		}
 		for name, content := range files {
+			if strings.HasPrefix(name, "mqtt/") {
+				continue // verbatim runtime copies, checked by TestGenerate_EmitsMQTTPackage
+			}
 			if err := os.WriteFile(filepath.Join(goldenDir, name), content, 0o644); err != nil {
 				t.Fatal(err)
 			}
@@ -98,6 +109,9 @@ func TestGenerate_Golden(t *testing.T) {
 	}
 
 	for name, content := range files {
+		if strings.HasPrefix(name, "mqtt/") {
+			continue
+		}
 		want, err := os.ReadFile(filepath.Join(goldenDir, name))
 		if err != nil {
 			t.Fatalf("read golden %s (run `go test ./internal/gen/... -update` if this is expected): %v", name, err)
@@ -113,23 +127,7 @@ func TestGenerate_Golden(t *testing.T) {
 // + go-vets it, proving the generated package is self-contained: it needs
 // nothing from the apic module at build time.
 func TestGenerate_SelfContained(t *testing.T) {
-	files := generateExample(t)
-
-	dir := t.TempDir()
-	genDir := filepath.Join(dir, "gen")
-	if err := os.MkdirAll(genDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for name, content := range files {
-		if err := os.WriteFile(filepath.Join(genDir, name), content, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	goMod := "module example.com/testapp\n\ngo 1.22\n"
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	dir := writeModule(t, generateExample(t))
 
 	for _, args := range [][]string{{"build", "./..."}, {"vet", "./..."}} {
 		cmd := exec.Command("go", args...)
@@ -139,14 +137,21 @@ func TestGenerate_SelfContained(t *testing.T) {
 		}
 	}
 
-	cmd := exec.Command("go", "list", "-deps", "./gen")
+	cmd := exec.Command("go", "list", "-deps", "-f", "{{if not .Standard}}{{.ImportPath}}{{end}}", "./...")
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("go list -deps ./gen failed: %v\n%s", err, out)
+		t.Fatalf("go list -deps ./... failed: %v\n%s", err, out)
 	}
-	if strings.Contains(string(out), "github.com/0to1a/apic") {
-		t.Errorf("generated package must not depend on github.com/0to1a/apic, got deps:\n%s", out)
+	var own int
+	for _, pkg := range strings.Fields(string(out)) {
+		if !strings.HasPrefix(pkg, "example.com/testapp/") {
+			t.Errorf("generated code depends on non-stdlib package %s", pkg)
+		}
+		own++
+	}
+	if own != 2 { // gen and gen/mqtt
+		t.Errorf("expected gen and gen/mqtt in deps, got:\n%s", out)
 	}
 }
 
@@ -155,18 +160,8 @@ func TestGenerate_SelfContained(t *testing.T) {
 // generated route with `use: [auth]` expects, via the generated WithAuth
 // helper — the bug §1 of the design doc fixes.
 func TestGenerate_MiddlewareIntegration(t *testing.T) {
-	files := generateExample(t)
-
-	dir := t.TempDir()
+	dir := writeModule(t, generateExample(t))
 	genDir := filepath.Join(dir, "gen")
-	if err := os.MkdirAll(genDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for name, content := range files {
-		if err := os.WriteFile(filepath.Join(genDir, name), content, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
 
 	const testSrc = `package gen
 
@@ -212,11 +207,6 @@ func TestAuthMiddlewareInjectsContext(t *testing.T) {
 func passthrough(next http.Handler) http.Handler { return next }
 `
 	if err := os.WriteFile(filepath.Join(genDir, "integration_test.go"), []byte(testSrc), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	goMod := "module example.com/testapp\n\ngo 1.22\n"
-	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(goMod), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
