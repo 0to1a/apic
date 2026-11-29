@@ -72,6 +72,14 @@ func runDiff(dir string, stdout, stderr io.Writer) error {
 		}
 	}
 
+	if entries, readErr := os.ReadDir(filepath.Join(out, "mqtt")); readErr == nil {
+		for _, e := range entries {
+			if _, ok := files["mqtt/"+e.Name()]; !ok && e.Type().IsRegular() && strings.HasSuffix(e.Name(), ".go") {
+				diffs = append(diffs, filepath.Join(out, "mqtt", e.Name())+" (stale, no longer generated)")
+			}
+		}
+	}
+
 	if c.TS != "" {
 		wantTS, err := gents.Generate(resolved)
 		if err != nil {
