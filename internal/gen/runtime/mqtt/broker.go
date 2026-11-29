@@ -53,6 +53,13 @@ type Broker struct {
 	conns   map[string]*brokerConn // connected clients by Client ID
 	wg      sync.WaitGroup         // accept loops and connection goroutines
 	down    chan struct{}          // closed when Close has finished
+
+	// Routing state. Lock order: b.mu, then routeMu, then session.mu, then
+	// brokerConn.mu; nothing under routeMu blocks on a client.
+	routeMu  sync.Mutex
+	subs     subtree[subscription]
+	retained map[string]*message    // by topic
+	shares   map[string]*shareGroup // by "$share/{group}/{filter}"
 }
 
 // NewBroker validates cfg, applies defaults and returns a broker that is not
@@ -91,11 +98,13 @@ func NewBroker(cfg BrokerConfig) (*Broker, error) {
 		cfg.Logger = log.Default()
 	}
 	return &Broker{
-		cfg:     cfg,
-		log:     cfg.Logger,
-		pending: map[net.Conn]struct{}{},
-		conns:   map[string]*brokerConn{},
-		down:    make(chan struct{}),
+		cfg:      cfg,
+		log:      cfg.Logger,
+		pending:  map[net.Conn]struct{}{},
+		conns:    map[string]*brokerConn{},
+		down:     make(chan struct{}),
+		retained: map[string]*message{},
+		shares:   map[string]*shareGroup{},
 	}, nil
 }
 
@@ -218,7 +227,9 @@ func (b *Broker) attach(c *brokerConn, ack *Connack) ReasonCode {
 	}
 	if old != nil {
 		old.shutdown(SessionTakenOver)
+		b.endSession(old.sess)
 	}
+	c.sess = newSession(b, c)
 	c.enqueue(ack)
 	b.conns[c.id] = c
 	delete(b.pending, c.nc)
@@ -231,5 +242,6 @@ func (b *Broker) detach(c *brokerConn) {
 	defer b.mu.Unlock()
 	if b.conns[c.id] == c {
 		delete(b.conns, c.id)
+		b.endSession(c.sess)
 	}
 }

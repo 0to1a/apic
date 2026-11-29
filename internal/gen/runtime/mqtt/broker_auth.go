@@ -34,9 +34,9 @@ func (b *Broker) login(clientID, username string, password []byte) (bool, *User)
 // topic, a topic name or filter. The ledger user's Rules and the ACL func must
 // both allow it. A shared subscription is checked on the filter it wraps.
 //
-// shortcut: a subscribe filter is matched against rule filters as if it were
-// a topic name, so rule "a/+" admits filter "a/#"; Task 5 must re-check read
-// permission per delivered topic (notes §8.1).
+// A subscribe filter is matched against rule filters as if it were a topic
+// name, so rule "a/+" admits filter "a/#"; that is only early feedback, as
+// read permission is re-checked per delivered topic (session.offer).
 func (c *brokerConn) allowed(topic string, write bool) bool {
 	_, topic, _ = splitShare(topic)
 	if u := c.user; u != nil && len(u.Rules) > 0 && !slices.ContainsFunc(u.Rules, func(r ACLRule) bool {

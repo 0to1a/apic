@@ -26,15 +26,18 @@ var writeTimeout = 10 * time.Second
 type brokerConn struct {
 	b       *Broker
 	nc      net.Conn
-	connect *Connect // as received: will, Receive Maximum, Maximum Packet Size, Session Expiry for Tasks 5–6
-	id      string   // Client ID, assigned if the CONNECT had none
-	user    *User    // ledger user whose Rules apply, or nil
+	connect *Connect                  // as received: will, Receive Maximum, Maximum Packet Size, Session Expiry for Tasks 5–6
+	id      string                    // Client ID, assigned if the CONNECT had none
+	user    *User                     // ledger user whose Rules apply, or nil
+	sess    *session                  // set by attach
+	aliases [topicAliasMax + 1]string // inbound Topic Aliases by number (§3.3.2.3.4); read loop only
 
-	mu      sync.Mutex
-	queue   []Packet // nil entry: close without sending DISCONNECT
-	closing bool     // final packet queued; later packets are discarded
-	wake    chan struct{}
-	done    chan struct{} // closed when the writer has exited and closed the socket
+	mu        sync.Mutex
+	queue     []Packet // nil entry: close without sending DISCONNECT
+	publishes int      // PUBLISH packets queued and not yet taken by the writer
+	closing   bool     // final packet queued; later packets are discarded
+	wake      chan struct{}
+	done      chan struct{} // closed when the writer has exited and closed the socket
 }
 
 // serve runs one accepted socket from CONNECT to close.
@@ -95,7 +98,11 @@ func (b *Broker) handshake(nc net.Conn, br *bufio.Reader) *brokerConn {
 	}
 	c := &brokerConn{b: b, nc: nc, connect: cp, id: cp.ClientID, wake: make(chan struct{}, 1), done: make(chan struct{})}
 	maxSize := b.cfg.MaxPacketSize
-	ack := &Connack{Properties: Properties{MaximumPacketSize: &maxSize}}
+	ack := &Connack{Properties: Properties{
+		MaximumPacketSize: &maxSize,
+		ReceiveMaximum:    ptrTo[uint16](brokerReceiveMax),
+		TopicAliasMaximum: ptrTo[uint16](topicAliasMax),
+	}}
 	if c.id == "" {
 		c.id = newClientID()
 		ack.Properties.AssignedClientIdentifier = c.id // [MQTT-3.2.2-16]
@@ -158,7 +165,7 @@ func (c *brokerConn) handle(p Packet) bool {
 	case *Pingreq:
 		c.enqueue(&Pingresp{}) // [MQTT-3.12.4-1]
 	case *Subscribe:
-		c.enqueue(&Suback{PacketID: p.PacketID, ReasonCodes: c.subscribe(p)})
+		c.subscribe(p)
 	case *Disconnect:
 		return false // Task 6: will (0x04 keeps it), Session Expiry change and its 0x82 case
 	case *Auth:
@@ -169,50 +176,6 @@ func (c *brokerConn) handle(p Packet) bool {
 		return false
 	default:
 		return c.route(p)
-	}
-	return true
-}
-
-// subscribe returns one SUBACK reason code per filter, in order [MQTT-3.8.4-6].
-// Task 5 stores granted subscriptions (subtree), applies subscription options
-// and sends retained messages; until then nothing is delivered.
-func (c *brokerConn) subscribe(p *Subscribe) []ReasonCode {
-	codes := make([]ReasonCode, len(p.Filters))
-	for i, f := range p.Filters {
-		switch {
-		case !validTopicFilter(f.Filter):
-			codes[i] = TopicFilterInvalid
-		case !c.allowed(f.Filter, false):
-			codes[i] = NotAuthorized
-		default:
-			codes[i] = ReasonCode(f.MaximumQoS)
-		}
-	}
-	return codes
-}
-
-// route handles PUBLISH, the QoS acknowledgements and UNSUBSCRIBE.
-//
-// shortcut: Task 4 stub that acknowledges and drops every PUBLISH so QoS 1/2
-// clients don't stall; Task 5 replaces it with routing, QoS state, topic
-// aliases and the write ACL check.
-func (c *brokerConn) route(p Packet) bool {
-	switch p := p.(type) {
-	case *Publish:
-		switch p.QoS {
-		case 1:
-			c.enqueue(&Puback{PacketID: p.PacketID, ReasonCode: NoMatchingSubscribers})
-		case 2:
-			c.enqueue(&Pubrec{PacketID: p.PacketID, ReasonCode: NoMatchingSubscribers})
-		}
-	case *Pubrel:
-		c.enqueue(&Pubcomp{PacketID: p.PacketID})
-	case *Unsubscribe:
-		codes := make([]ReasonCode, len(p.Filters))
-		for i := range codes {
-			codes[i] = NoSubscriptionExisted
-		}
-		c.enqueue(&Unsuback{PacketID: p.PacketID, ReasonCodes: codes})
 	}
 	return true
 }
@@ -228,12 +191,20 @@ func (c *brokerConn) fail(code ReasonCode, err error) {
 // packets are discarded, packets still queued are skipped (except CONNACK),
 // and the socket gets one absolute write deadline, so the whole shutdown
 // takes at most writeTimeout however large the backlog.
-// Task 5 bounds PUBLISH by MaxQueued before calling it; acks are never dropped.
+// A QoS 0 PUBLISH is refused once MaxQueued PUBLISHes are queued (QoS > 0
+// ones are bounded by the session's send quota); other packets are never
+// refused while open.
 func (c *brokerConn) enqueue(p Packet) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closing {
 		return false
+	}
+	if pub, ok := p.(*Publish); ok {
+		if pub.QoS == 0 && c.publishes >= c.b.cfg.MaxQueued {
+			return false
+		}
+		c.publishes++
 	}
 	if _, final := p.(*Disconnect); final || p == nil {
 		c.closing = true
@@ -298,6 +269,9 @@ func (c *brokerConn) writeLoop() {
 func (c *brokerConn) arm(p Packet) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if _, ok := p.(*Publish); ok {
+		c.publishes--
+	}
 	if c.closing {
 		switch p.(type) {
 		case *Connack, *Disconnect:
