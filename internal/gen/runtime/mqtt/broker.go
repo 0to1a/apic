@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -178,6 +179,7 @@ func (b *Broker) Start() error {
 		b.lns = append(b.lns, ln)
 	}
 	if b.cfg.Unix != "" {
+		removeStaleSocket(b.cfg.Unix)
 		ln, err := net.Listen("unix", b.cfg.Unix)
 		if err != nil {
 			for _, l := range b.lns {
@@ -208,6 +210,20 @@ func (b *Broker) Start() error {
 		go b.storeLoop()
 	}
 	return nil
+}
+
+// removeStaleSocket removes the unix socket at path if nobody accepts on it,
+// as after a crash, so Start can bind again. Anything that is not a socket is
+// left alone: Listen then fails.
+func removeStaleSocket(path string) {
+	if fi, err := os.Lstat(path); err != nil || fi.Mode()&os.ModeSocket == 0 {
+		return
+	}
+	if nc, err := net.DialTimeout("unix", path, time.Second); err == nil {
+		nc.Close() // a live listener: Listen reports the conflict
+		return
+	}
+	os.Remove(path)
 }
 
 // Addr returns the TCP listener's address, or nil without one.

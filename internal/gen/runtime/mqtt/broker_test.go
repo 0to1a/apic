@@ -510,3 +510,53 @@ func selfSignedCert(t *testing.T) (tls.Certificate, *x509.CertPool) {
 	pool.AddCert(leaf)
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, pool
 }
+
+// Final review #3: a socket file left by a crash doesn't stop a restart, but
+// a live broker's socket or a regular file at the path is never removed.
+func TestBroker_UnixStaleSocket(t *testing.T) {
+	dir, err := os.MkdirTemp("", "mq") // short path: unix socket paths are limited to ~104 bytes on macOS
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "b.sock")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: sock, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.SetUnlinkOnClose(false)
+	ln.Close() // as after a crash: the file stays, nobody listens
+	startBroker(t, BrokerConfig{Unix: sock})
+	mustConnect(t, setupConn(t, dialUnix(t, sock)), "after-restart")
+
+	if b2, err := NewBroker(BrokerConfig{Unix: sock}); err != nil {
+		t.Fatal(err)
+	} else if err := b2.Start(); err == nil {
+		b2.Close()
+		t.Fatal("second broker took over a live socket")
+	}
+	mustConnect(t, setupConn(t, dialUnix(t, sock)), "still-served")
+
+	file := filepath.Join(dir, "f")
+	if err := os.WriteFile(file, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if b3, err := NewBroker(BrokerConfig{Unix: file}); err != nil {
+		t.Fatal(err)
+	} else if err := b3.Start(); err == nil {
+		b3.Close()
+		t.Fatal("Start over a regular file succeeded")
+	}
+	if data, err := os.ReadFile(file); err != nil || string(data) != "keep" {
+		t.Fatalf("regular file changed: %q, %v", data, err)
+	}
+}
+
+func dialUnix(t *testing.T, path string) net.Conn {
+	t.Helper()
+	nc, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatalf("unix dial: %v", err)
+	}
+	return nc
+}
