@@ -158,9 +158,11 @@ Scope (design §2, §5):
     PUBLISH [MQTT-4.3.3-6];
   - do both in **original send order** [MQTT-4.6.0-1]. Use the session's
     sequence number, not packet-identifier order (identifiers wrap).
-- Resent PUBLISHes consume the new connection's send quota. If the server's new
-  Receive Maximum is smaller than what is outstanding, send the oldest ones
-  first, up to the quota, and the rest as acks arrive.
+- **Judgement:** count resent PUBLISHes against the new connection's send
+  quota. The spec doesn't say whether resends count; this is the conservative
+  reading of §4.9. If the server's new Receive Maximum is smaller than what is
+  outstanding, send the oldest ones first, up to the quota, and the rest as acks
+  arrive.
 - **Encode afresh**; never replay cached bytes. Any topic alias in them belongs to
   the dead connection [MQTT-3.3.2-7].
 - Callers blocked in `Publish` keep waiting and complete when the ack arrives
@@ -275,9 +277,9 @@ Scope (design §2, §5):
   - Cost: a slow Handler on one topic delays acks for the others behind it. The
     server's send quota (our Receive Maximum) then fills and it pauses. That is
     still correct backpressure, and it is the price of the spec rule.
-  - **Pitfall:** acking straight from each worker as it finishes violates the
-    spec. Strict brokers may then treat a later message's identifier as
-    reusable while an earlier one is still pending.
+  - **Pitfall:** acking straight from each worker as it finishes breaks
+    [MQTT-4.6.0-2/3]. Many brokers tolerate it, which is why it goes unnoticed,
+    but it is still non-compliant.
 - **Backpressure without stalling the connection:**
   - The design says that a full dispatcher queue *blocks* intake instead of
     dropping. If that block happens inside the network read loop, the client

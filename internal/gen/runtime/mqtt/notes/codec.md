@@ -85,7 +85,7 @@ the caller's job), but it must reject anything that is malformed in itself.
   Remaining Length VBI, plus Remaining Length (§2.1.4). Maximum Packet Size
   (§3.1.2.11.4, §3.2.2.3.6) is compared with this total. **Pitfall:** comparing
   only Remaining Length + 1 ignores the 1–4 length bytes and lets a packet
-  through that is 3 bytes too large.
+  through that is up to 4 bytes too large.
 - Order of operations when reading: read the first byte, then the VBI one byte at
   a time (at most 4), compute the total size, and compare it with the configured
   maximum. **Only then** allocate exactly Remaining Length bytes and read them
@@ -395,9 +395,10 @@ the caller's job), but it must reject anything that is malformed in itself.
 - Remaining Length 1: reason only.
 - Remaining Length ≥ 2: reason + Property Length + properties ("if the Remaining
   Length is less than 2, a value of 0 is used", §3.14.2.2.1).
-- Reason must come from the DISCONNECT column of the §2.4 table. Note that the
-  table marks some codes as client-only (0x04) and many as server-only (0x8B,
-  0x8D, 0x8E, …). A direction check belongs in the caller.
+- Reason must be one of the DISCONNECT codes (§2.4 table; Table 3-10 in
+  §3.14.2.1). Table 3-10 also has a "Sent by" column: 0x04 is client-only, and
+  many codes (0x87, 0x89, 0x8B, 0x8D, 0x8E, 0x8F, 0x9A–0xA2, …) are server-only.
+  The direction check belongs in the caller.
 
 ### 5.10 AUTH (§3.15)
 

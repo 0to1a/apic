@@ -77,7 +77,8 @@ The CONNACK MUST be the first packet the server sends (other than AUTH), and
 only one per connection ([MQTT-3.2.0-1/2]). Properties worth sending:
 
 - **Receive Maximum**: our inbound QoS > 0 limit for this client. Choose a
-  modest value (tens to low hundreds). It is the main backpressure lever (§4).
+  modest value (tens to low hundreds). It bounds how much one publisher can have
+  outstanding (§4).
 - **Maximum Packet Size**: the configured limit (default 1 MiB).
 - **Topic Alias Maximum**: how many inbound aliases we will hold for this
   connection. **Judgement:** a small number such as 10–20. The default 0 (absent)
@@ -108,8 +109,9 @@ only one per connection ([MQTT-3.2.0-1/2]). Properties worth sending:
   0x8D Keep Alive timeout.
 - Implement it as a **read** deadline, refreshed after every packet read (any
   packet counts, not only PINGREQ). Do the 1.5× multiplication in time-duration
-  arithmetic. **Pitfall:** computing it as integer seconds (`k + k/2`) turns a
-  1-second Keep Alive into a 1-second timeout instead of 1.5 seconds.
+  arithmetic. **Pitfall:** whole-second integer arithmetic rounds the half
+  second away, so a 1-second Keep Alive gets a 1-second timeout instead of 1.5
+  seconds.
 - Don't use one combined read+write deadline for keepalive. A write deadline is
   a separate concern (§9: slow consumer).
 - Keep Alive 0 disables the mechanism. **Judgement:** the broker may impose a
@@ -241,7 +243,9 @@ Concurrency hazards:
 With Session Present = 1, after CONNACK, in this order:
 
 1. **Retransmit in-flight outbound messages**, in the order they were originally
-   sent [MQTT-4.4.0-1], [MQTT-4.6.0-1]:
+   sent. [MQTT-4.4.0-1] requires the resend. Ordering follows from the
+   server's Ordered Topic rule [MQTT-4.6.0-5/6]; [MQTT-4.6.0-1] states the same
+   rule for clients.
    - a QoS 1 PUBLISH not yet PUBACKed, and a QoS 2 PUBLISH not yet PUBRECed: the
      same packet identifier, **DUP = 1** [MQTT-3.3.1-1];
    - a QoS 2 message that already got PUBREC: resend **PUBREL**, never the
@@ -255,7 +259,7 @@ Details:
 - Keep in-flight entries in send order with a **per-session sequence number**.
   **Pitfall:** sorting by packet identifier breaks at wrap-around (65535 → 1).
   Sorting by a timestamp with one-second resolution reorders messages sent in
-  the same second. Both violate [MQTT-4.6.0-1].
+  the same second. Both break ordering (§4.6).
 - Store messages in a **connection-neutral** form: full topic name, original
   QoS, payload, properties, and the time received (for expiry). Apply the
   per-connection pieces only when writing to the wire: topic alias, remaining
@@ -263,11 +267,12 @@ Details:
   the encoded bytes of the first transmission and resending them after
   reconnect sends a topic alias that no longer exists on the new connection
   [MQTT-3.3.2-7].
-- Retransmitted PUBLISHes count against the new connection's send quota
-  (§4.9). If the client's new Receive Maximum is smaller than the number of
-  unacknowledged messages, resend the oldest ones up to the quota and the rest as
-  acks come back. This keeps the order. PUBRELs are not PUBLISHes, so they don't
-  consume quota.
+- **Judgement:** count retransmitted PUBLISHes against the new connection's
+  send quota. The spec doesn't say whether resends count; this is the
+  conservative reading of §4.9. If the client's new Receive Maximum is smaller
+  than the number of unacknowledged messages, resend the oldest ones up to the
+  quota and the rest as acks come back. This keeps the order. PUBRELs are not
+  PUBLISHes, so they don't consume quota.
 - **No other retransmission.** MQTT 5 forbids resending at any other time
   (timeouts, timers) [MQTT-4.4.0-1]. **Pitfall:** the 3.1.1-era "retry unacked
   after N seconds" loop is a spec violation in v5.
@@ -321,10 +326,12 @@ There are two independent quotas per connection.
   PUBCOMP, or when we send PUBREC with ≥ 0x80.
 - If the client exceeds the limit: DISCONNECT 0x93 (§3.3.4 after
   [MQTT-3.3.4-7]).
-- Because the design sends acks only after delivery (Handler semantics), a slow
-  consumer naturally stops the publisher at this limit. That is the intended
-  backpressure. Keep the advertised value consistent with how much you're
-  willing to buffer per publisher.
+- Spec baseline: the broker acks a publisher as soon as it has taken ownership.
+  That means the message is in the queue of every matching session
+  ([MQTT-4.3.2-4], [MQTT-4.5.0-1]; see §5.2). Routing never waits for a
+  subscriber (§9), so this limit mainly protects the broker from publishers
+  that pipeline too much. It is **not** a way to slow publishers down to the
+  speed of a slow subscriber; that is what the bounded queues in §9 are for.
 
 **Outbound (broker → client): the client's Receive Maximum from CONNECT.**
 
@@ -377,9 +384,16 @@ There are two independent quotas per connection.
   same identifier [MQTT-4.3.2-4].
 - After the PUBACK, a new PUBLISH with that identifier is a **new** message, even
   if DUP = 1 [MQTT-4.3.2-5]. At-least-once, so duplicates are expected.
-- Per design: the PUBACK goes out after the message is handed off. For
-  in-process subscribers, that is after the Handler returns (Handler contract in
-  common.md).
+- "Routes the message" means it has been appended to each matching session's
+  queue, including the queue of the in-process application subscription. It
+  does **not** mean waiting until any subscriber has processed it. The Handler
+  contract in common.md ("acks only after the Handler returns") governs the
+  in-process subscription's own queue: an entry is removed only after its
+  Handler returns, which is the in-process equivalent of a subscriber's PUBACK.
+  Whether an external publisher's PUBACK should also wait for the in-process
+  Handler is a coordinator decision, because design §5 can be read either way.
+  If it does wait, it must not block the publisher's read loop (§9) and it must
+  keep PUBACKs in receipt order.
 
 ### 5.3 QoS 2 (§4.3.3), the most error-prone part
 
@@ -405,10 +419,10 @@ There are two independent quotas per connection.
   state, or after a duplicate PUBREL.
 - If we sent PUBREC ≥ 0x80 (refused), the identifier is not held. The next
   PUBLISH with it is new [MQTT-4.3.3-9].
-- Delivery method: the spec allows forwarding on PUBLISH ("method A", which is
-  what the flow above does) or holding the message until PUBREL. Forwarding on
-  PUBLISH is simpler and is what the "store identifier, initiate onward
-  delivery" example in §4.4 shows.
+- Delivery timing: the flow above forwards on receipt of the PUBLISH. That is
+  what the "store Packet Identifier, then initiate onward delivery" example in
+  §4.4 (Figure 4.3) shows. Holding the message back until PUBREL is also
+  possible, but it adds state for no benefit here.
 
 ### 5.4 Restart in the middle of a QoS 2 flow (Review Focus 4)
 
