@@ -37,7 +37,7 @@ package gen
 import "context"
 
 type Service interface {
-{{range .Routes}}	{{.MethodName}}(ctx context.Context, req *{{.Request.Name}}) {{if .ResponseType}}(*{{.ResponseType}}, error){{else}}error{{end}}
+{{range .Routes}}	{{.MethodName}}(ctx context.Context, req *{{.Request.Name}}{{if .Stream}}, send func(*{{.ResponseType}}) error) error{{else}}) {{if .ResponseType}}(*{{.ResponseType}}, error){{else}}error{{end}}{{end}}
 {{end}}{{if .Crons}}
 {{range .Crons}}	// {{.Label}} runs every {{.EverySrc}}{{if .OnStart}}, and once at startup{{end}}.
 	{{.MethodName}}(ctx context.Context) error
@@ -153,7 +153,9 @@ func RegisterRoutes(mux *http.ServeMux, svc Service, mw Middlewares, opts ...Opt
 			return
 		}
 		req.{{.GoName}} = {{.GoName | untitle}}Val
-{{end}}{{end}}{{if .ResponseType}}		resp, err := svc.{{.MethodName}}(r.Context(), req)
+{{end}}{{end}}{{if .Stream}}		sse := newSSEWriter(w, r, cfg)
+		sse.finish(svc.{{.MethodName}}(r.Context(), req, func(ev *{{.ResponseType}}) error { return sse.send(ev) }))
+{{else if .ResponseType}}		resp, err := svc.{{.MethodName}}(r.Context(), req)
 		if err != nil {
 			WriteError(w, cfg, err)
 			return

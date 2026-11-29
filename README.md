@@ -61,8 +61,8 @@ lines of YAML instead of a few files of plumbing.
 
 ### Generated runtime
 
-`apic generate` writes five runtime files (`bind.go`, `codes.go`, `envelope.go`,
-`options.go`, `status.go`) into the output package alongside `types.go`,
+`apic generate` writes six runtime files (`bind.go`, `codes.go`, `envelope.go`,
+`options.go`, `status.go`, `stream.go`) into the output package alongside `types.go`,
 `service.go`, `middleware.go`, `routes.go`, and `crons.go`. The generated package is
 self-contained — it imports only the standard library, never `apic` itself —
 so handlers call `gen.Error` / `gen.Errorf` and reference codes like
@@ -182,10 +182,66 @@ under a group's `routes:` list, each with:
 | `query` | Query-string fields. |
 | `header` | Header fields (`X-Client-Id: str`). |
 | `resp` | Response fields, or a bare type name (`resp: Post`) to reuse a named type. Omit `resp` entirely for a 204 No Content response. |
+| `stream` | Makes the route a Server-Sent Events stream instead of a JSON response: event fields, or a bare type name (`stream: Post`). Can't be combined with `resp`. See below. |
 | `use` / `skip` | Per-route middleware additions/exclusions. |
 
 Path parameters (`/posts/{id}`) are picked up automatically as required
 string fields — no need to declare `id` under `body`/`query`.
+
+**Streaming (Server-Sent Events):**
+
+```yaml
+- GET /posts/{id}/events:
+    stream: Post
+```
+
+The Service method gets a `send` callback instead of returning a response:
+
+```go
+func (s *svc) GetPostsByIDEvents(ctx context.Context, req *gen.GetPostsByIDEventsRequest, send func(*gen.Post) error) error {
+	for post := range s.updates(ctx, req.ID) {
+		if err := send(post); err != nil {
+			return err // client went away
+		}
+	}
+	return nil
+}
+```
+
+Binding and middleware work exactly like any other route. Each `send` writes one
+`data:` frame holding the usual success envelope (`{"code":0,"status":"OK","data":...}`,
+or your `WithEncoder` shape) and flushes it. Headers go out on the first `send`, so
+an error returned *before* any event is a normal HTTP error response (404, 403, ...);
+an error *after* it becomes a final `event: error` frame carrying the error envelope.
+When the client disconnects, `ctx` is cancelled and the return value is ignored.
+`send` is safe to call from several goroutines.
+
+Things to know:
+- A middleware that wraps the `http.ResponseWriter` must implement
+  `Unwrap() http.ResponseWriter` (or `Flush()`), otherwise `send` returns an error
+  instead of silently buffering.
+- `http.Server.WriteTimeout` applies to the whole stream; set it to `0` (or clear
+  it per request with `http.ResponseController.SetWriteDeadline` in a middleware)
+  for long-lived streams.
+- Headers are only sent with the first event, so a stream that stays quiet for a
+  long time may hit a proxy's response timeout before it starts.
+- No heartbeats, event `id`s or `retry:` are sent. If a proxy closes idle
+  connections, send events often enough to keep it open.
+
+In the TypeScript client a stream route is an async generator, and `ApiError`
+is thrown both for a non-2xx response and for an `event: error` frame:
+
+```ts
+const ac = new AbortController();
+for await (const post of client.getPostsByIDEvents({ id: "42" }, { signal: ac.signal })) {
+  render(post);
+  if (done) break; // closes the connection once this event is handled
+}
+// ac.abort() stops it at any time, even while no events are arriving (e.g. on unmount).
+```
+
+It uses `fetch` rather than `EventSource`, so `headers` (auth) work and any
+HTTP method can stream.
 
 See `internal/gen/testdata/example.yaml` for a complete contract, and
 `docs/superpowers/specs/2026-09-10-apic-parser-generator-design.md` for the

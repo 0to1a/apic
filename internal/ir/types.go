@@ -62,7 +62,8 @@ type RouteIR struct {
 	MuxPattern   string // "METHOD /path", ready for http.ServeMux.Handle
 	MethodName   string // Service interface method name
 	Request      StructIR
-	ResponseType string // Go type name used as `data`; "" means 204 No Content
+	ResponseType string // Go type name used as `data`; "" means 204 No Content. For a Stream route, the event type.
+	Stream       bool   // Server-Sent Events route: the service sends ResponseType values one by one
 	Middlewares  []MiddlewareIR
 }
 

@@ -41,6 +41,7 @@ type Route struct {
 	Query  Fields
 	Header Fields
 	Resp   Resp
+	Stream *Resp // `stream:` (Server-Sent Events) event type; nil when the key is absent
 	Use    []string
 	Skip   []string
 	Loc    Loc
@@ -245,6 +246,10 @@ func parseRoutes(seq *yaml.Node) ([]Route, error) {
 					r.Header, err = parseFields(v)
 				case "resp":
 					r.Resp, err = parseResp(v)
+				case "stream":
+					var st Resp
+					st, err = parseResp(v)
+					r.Stream = &st
 				case "use":
 					r.Use, err = parseStringList(v)
 				case "skip":

@@ -96,7 +96,10 @@ func writeStubs(dir, out string, resolved *ir.ContractIR, stdout io.Writer) erro
 	}
 	fmt.Fprintf(&b, "type serviceImpl struct{}\n\n")
 	for _, r := range resolved.Routes {
-		if r.ResponseType == "" {
+		if r.Stream {
+			fmt.Fprintf(&b, "func (serviceImpl) %s(ctx context.Context, req *%s.%s, send func(*%s.%s) error) error {\n\treturn %s.Errorf(%s.Unimplemented, %q)\n}\n\n",
+				r.MethodName, pkgName, r.Request.Name, pkgName, r.ResponseType, pkgName, pkgName, "TODO: implement "+r.MethodName)
+		} else if r.ResponseType == "" {
 			fmt.Fprintf(&b, "func (serviceImpl) %s(ctx context.Context, req *%s.%s) error {\n\treturn %s.Errorf(%s.Unimplemented, %q)\n}\n\n",
 				r.MethodName, pkgName, r.Request.Name, pkgName, pkgName, "TODO: implement "+r.MethodName)
 		} else {

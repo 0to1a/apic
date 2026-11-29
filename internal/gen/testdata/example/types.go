@@ -54,6 +54,11 @@ type GetPostsByIDRequest struct {
 	Auth User   `json:"-"`
 }
 
+type GetPostsByIDEventsRequest struct {
+	ID   string `path:"id" json:"-"`
+	Auth User   `json:"-"`
+}
+
 type DeletePostsByIDRequest struct {
 	ID   string `path:"id" json:"-"`
 	Auth User   `json:"-"`

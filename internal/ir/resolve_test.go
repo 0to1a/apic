@@ -255,3 +255,45 @@ groups:
 		}
 	}
 }
+
+func TestResolve_Stream(t *testing.T) {
+	c, err := contract.Parse([]byte(`
+version: 1
+service: Service
+types:
+  Post:
+    id: str!
+groups:
+  - prefix: /
+    use: []
+    routes:
+      - GET /posts/{id}/events:
+          stream: Post
+      - GET /ticks:
+          stream:
+            n: int!
+`))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	resolved, err := Resolve(c)
+	if err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	byRef, inline := resolved.Routes[0], resolved.Routes[1]
+	if !byRef.Stream || byRef.ResponseType != "Post" {
+		t.Errorf("ref route: Stream=%v ResponseType=%q, want true, Post", byRef.Stream, byRef.ResponseType)
+	}
+	if !inline.Stream || inline.ResponseType != "GetTicksEvent" {
+		t.Errorf("inline route: Stream=%v ResponseType=%q, want true, GetTicksEvent", inline.Stream, inline.ResponseType)
+	}
+	found := false
+	for _, s := range resolved.Types {
+		if s.Name == "GetTicksEvent" && len(s.Fields) == 1 && s.Fields[0].GoName == "N" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("expected a generated GetTicksEvent struct with field N, got types %+v", resolved.Types)
+	}
+}

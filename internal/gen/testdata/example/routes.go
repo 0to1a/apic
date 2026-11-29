@@ -88,6 +88,22 @@ func RegisterRoutes(mux *http.ServeMux, svc Service, mw Middlewares, opts ...Opt
 		WriteSuccess(w, cfg, resp)
 	})))
 
+	mux.Handle("GET /posts/{id}/events", mw.Auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req := &GetPostsByIDEventsRequest{}
+		if err := Bind(r, req); err != nil {
+			WriteError(w, cfg, err)
+			return
+		}
+		authVal, ok := r.Context().Value(ctxKeyAuth).(User)
+		if !ok {
+			WriteError(w, cfg, Errorf(Internal, "middleware %q did not set expected context value", "auth"))
+			return
+		}
+		req.Auth = authVal
+		sse := newSSEWriter(w, r, cfg)
+		sse.finish(svc.GetPostsByIDEvents(r.Context(), req, func(ev *Post) error { return sse.send(ev) }))
+	})))
+
 	mux.Handle("DELETE /posts/{id}", mw.Auth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		req := &DeletePostsByIDRequest{}
 		if err := Bind(r, req); err != nil {

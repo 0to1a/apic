@@ -151,6 +151,18 @@ func Validate(c *contract.Contract) []error {
 			} else {
 				checkFields(where, "resp", r.Resp.Fields, nil)
 			}
+			if st := r.Stream; st != nil {
+				switch {
+				case !r.Resp.Empty:
+					errs = append(errs, &ValidationError{Line: r.Loc.Line, Message: fmt.Sprintf("%s: has both \"resp\" and \"stream\"", where), Suggestion: "keep resp for a single JSON response, or stream for Server-Sent Events"})
+				case st.Empty:
+					errs = append(errs, &ValidationError{Line: r.Loc.Line, Message: fmt.Sprintf("%s: \"stream\" needs an event type", where), Suggestion: "use stream: TypeName or a fields block"})
+				case st.Ref != "":
+					checkTypeRef(where, st.Loc.Line, st.Ref)
+				default:
+					checkFields(where, "stream", st.Fields, nil)
+				}
+			}
 		}
 	}
 

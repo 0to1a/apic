@@ -181,22 +181,32 @@ func resolveRoute(g contract.Group, r contract.Route, types map[string]contract.
 
 	request := StructIR{Name: methodName + "Request", Fields: fields}
 
+	// A stream route's event type resolves exactly like a resp, under its
+	// own auto-name suffix.
+	resp, suffix := r.Resp, "Response"
+	if r.Stream != nil {
+		if r.Stream.Empty {
+			return RouteIR{}, nil, fmt.Errorf("line %d: \"stream\" needs an event type", r.Loc.Line)
+		}
+		resp, suffix = *r.Stream, "Event"
+	}
+
 	var respType string
 	var extra []StructIR
 	switch {
-	case r.Resp.Empty:
+	case resp.Empty:
 		// respType stays "" -> 204 No Content
-	case r.Resp.Ref != "":
-		if _, ok := types[r.Resp.Ref]; !ok {
-			return RouteIR{}, nil, fmt.Errorf("line %d: unknown type %q — define it under types:", r.Resp.Loc.Line, r.Resp.Ref)
+	case resp.Ref != "":
+		if _, ok := types[resp.Ref]; !ok {
+			return RouteIR{}, nil, fmt.Errorf("line %d: unknown type %q — define it under types:", resp.Loc.Line, resp.Ref)
 		}
-		respType = r.Resp.Ref
+		respType = resp.Ref
 	default:
-		respFields, err := resolveFields(r.Resp.Fields, types, SourceBody, map[string]bool{})
+		respFields, err := resolveFields(resp.Fields, types, SourceBody, map[string]bool{})
 		if err != nil {
 			return RouteIR{}, nil, err
 		}
-		respType = methodName + "Response"
+		respType = methodName + suffix
 		extra = append(extra, StructIR{Name: respType, Fields: respFields})
 	}
 
@@ -207,6 +217,7 @@ func resolveRoute(g contract.Group, r contract.Route, types map[string]contract.
 		MethodName:   methodName,
 		Request:      request,
 		ResponseType: respType,
+		Stream:       r.Stream != nil,
 		Middlewares:  mws,
 	}, extra, nil
 }

@@ -49,6 +49,10 @@ export interface GetPostsByIDRequest {
   "id": string;
 }
 
+export interface GetPostsByIDEventsRequest {
+  "id": string;
+}
+
 export interface DeletePostsByIDRequest {
   "id": string;
 }
@@ -88,6 +92,33 @@ export function createClient(opts: {
       res.status,
       env.details as Record<string, unknown> | undefined,
     );
+  }
+
+  async function* readEvents(res: Response): AsyncGenerator<{ event: string; data: string }> {
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) return;
+        buf += decoder.decode(value, { stream: true });
+        let end: number;
+        while ((end = buf.indexOf("\n\n")) >= 0) {
+          const frame = buf.slice(0, end);
+          buf = buf.slice(end + 2);
+          let event = "message";
+          const data: string[] = [];
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("event: ")) event = line.slice(7);
+            else if (line.startsWith("data: ")) data.push(line.slice(6));
+          }
+          yield { event, data: data.join("\n") };
+        }
+      }
+    } finally {
+      reader.cancel().catch(() => {});
+    }
   }
 
   return {
@@ -162,6 +193,30 @@ export function createClient(opts: {
       }
       const env = await res.json();
       return env.data as Post;
+    },
+    async *getPostsByIDEvents(req: GetPostsByIDEventsRequest, { signal }: { signal?: AbortSignal } = {}): AsyncGenerator<Post> {
+      let url = `${opts.baseUrl ?? ""}/posts/${encodeURIComponent(String(req["id"]))}/events`;
+      const headers = new Headers(opts.headers?.() ?? {});
+      headers.set("Accept", "text/event-stream");
+      const res = await fetch(url, {
+        method: "GET",
+        headers,
+        signal,
+      });
+      if (!res.ok) {
+        const err = await parseError(res);
+        opts.onError?.(err);
+        throw err;
+      }
+      for await (const ev of readEvents(res)) {
+        const env = JSON.parse(ev.data);
+        if (ev.event === "error") {
+          const err = new ApiError(env.message ?? "stream error", env.status ?? "UNKNOWN", res.status, env.details);
+          opts.onError?.(err);
+          throw err;
+        }
+        yield env.data as Post;
+      }
     },
     async deletePostsByID(req: DeletePostsByIDRequest): Promise<void> {
       let url = `${opts.baseUrl ?? ""}/posts/${encodeURIComponent(String(req["id"]))}`;

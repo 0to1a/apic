@@ -227,3 +227,62 @@ groups:
 		t.Fatalf("expected no errors, got %v", errs)
 	}
 }
+
+const streamHead = `
+version: 1
+service: Service
+types:
+  Post:
+    id: str!
+groups:
+  - prefix: /
+    use: []
+    routes:
+`
+
+func TestValidate_StreamWithRespIsAnError(t *testing.T) {
+	errs := validateYAML(t, streamHead+`
+      - GET /events:
+          resp: Post
+          stream: Post
+`)
+	assertOneError(t, errs, `route GET /events: has both "resp" and "stream"`)
+}
+
+func TestValidate_StreamWithoutEventTypeIsAnError(t *testing.T) {
+	errs := validateYAML(t, streamHead+`
+      - GET /events:
+          stream:
+`)
+	assertOneError(t, errs, `route GET /events: "stream" needs an event type`)
+}
+
+func TestValidate_StreamUnknownType(t *testing.T) {
+	errs := validateYAML(t, streamHead+`
+      - GET /events:
+          stream: Comment
+`)
+	assertOneError(t, errs, `unknown type "Comment"`)
+}
+
+func TestValidate_StreamFieldsUnknownType(t *testing.T) {
+	errs := validateYAML(t, streamHead+`
+      - GET /events:
+          stream:
+            post: Comment
+`)
+	assertOneError(t, errs, `unknown type "Comment"`)
+}
+
+func TestValidate_StreamIsValid(t *testing.T) {
+	errs := validateYAML(t, streamHead+`
+      - GET /events:
+          stream: Post
+      - GET /ticks:
+          stream:
+            n: int!
+`)
+	if len(errs) != 0 {
+		t.Fatalf("expected no errors, got %v", errs)
+	}
+}

@@ -304,3 +304,31 @@ func TestRunGenerate_CronStubsCompile(t *testing.T) {
 		t.Fatalf("go build ./... in %s failed: %v\n%s", dir, err, out)
 	}
 }
+
+// TestRunGenerate_StreamStubsCompile checks that --stubs gives a `stream:`
+// route the send-callback signature the Service interface expects.
+func TestRunGenerate_StreamStubsCompile(t *testing.T) {
+	dir := t.TempDir()
+	writeApicYAML(t, dir, starterContract+"      - GET /events:\n          stream:\n            msg: str!\n")
+	writeTestGoMod(t, dir)
+	writeTestMainGo(t, dir)
+
+	var stdout, stderr bytes.Buffer
+	if err := runGenerate(dir, true, &stdout, &stderr); err != nil {
+		t.Fatalf("runGenerate: %v (stderr: %s)", err, stderr.String())
+	}
+
+	data, err := os.ReadFile(filepath.Join(dir, "service.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "func (serviceImpl) GetEvents(ctx context.Context, req *gen.GetEventsRequest, send func(*gen.GetEventsEvent) error) error {") {
+		t.Errorf("expected a GetEvents stream stub, got:\n%s", data)
+	}
+
+	cmd := exec.Command("go", "build", "./...")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build ./... in %s failed: %v\n%s", dir, err, out)
+	}
+}

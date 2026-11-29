@@ -104,7 +104,14 @@ func writeClient(b *strings.Builder, c *ir.ContractIR) {
       env.details as Record<string, unknown> | undefined,
     );
   }
-
+`)
+	for _, r := range c.Routes {
+		if r.Stream {
+			b.WriteString(readEventsTS)
+			break
+		}
+	}
+	b.WriteString(`
   return {
 `)
 	for _, r := range c.Routes {
@@ -138,7 +145,12 @@ func writeMethod(b *strings.Builder, r ir.RouteIR) {
 		}
 	}
 
-	fmt.Fprintf(b, "    async %s(req: %s): Promise<%s> {\n", name, r.Request.Name, returnType)
+	if r.Stream {
+		// signal lets callers stop a quiet stream: break only takes effect once the next event arrives.
+		fmt.Fprintf(b, "    async *%s(req: %s, { signal }: { signal?: AbortSignal } = {}): AsyncGenerator<%s> {\n", name, r.Request.Name, r.ResponseType)
+	} else {
+		fmt.Fprintf(b, "    async %s(req: %s): Promise<%s> {\n", name, r.Request.Name, returnType)
+	}
 	fmt.Fprintf(b, "      let url = `${opts.baseUrl ?? \"\"}%s`;\n", pathExpr(r.Path))
 
 	if len(query) > 0 {
@@ -152,6 +164,9 @@ func writeMethod(b *strings.Builder, r ir.RouteIR) {
 	}
 
 	b.WriteString("      const headers = new Headers(opts.headers?.() ?? {});\n")
+	if r.Stream {
+		b.WriteString("      headers.set(\"Accept\", \"text/event-stream\");\n")
+	}
 	if len(body) > 0 {
 		b.WriteString("      headers.set(\"Content-Type\", \"application/json\");\n")
 	}
@@ -161,6 +176,9 @@ func writeMethod(b *strings.Builder, r ir.RouteIR) {
 	}
 
 	fmt.Fprintf(b, "      const res = await fetch(url, {\n        method: %q,\n        headers,\n", r.Method)
+	if r.Stream {
+		b.WriteString("        signal,\n")
+	}
 	if len(body) > 0 {
 		b.WriteString("        body: JSON.stringify({\n")
 		for _, f := range body {
@@ -176,6 +194,21 @@ func writeMethod(b *strings.Builder, r ir.RouteIR) {
         throw err;
       }
 `)
+	if r.Stream {
+		// httpStatus is the stream's own (200): the error arrived mid-stream.
+		fmt.Fprintf(b, `      for await (const ev of readEvents(res)) {
+        const env = JSON.parse(ev.data);
+        if (ev.event === "error") {
+          const err = new ApiError(env.message ?? "stream error", env.status ?? "UNKNOWN", res.status, env.details);
+          opts.onError?.(err);
+          throw err;
+        }
+        yield env.data as %s;
+      }
+    },
+`, r.ResponseType)
+		return
+	}
 	if r.ResponseType == "" {
 		b.WriteString("    },\n")
 		return
@@ -192,3 +225,41 @@ func pathExpr(path string) string {
 		return fmt.Sprintf("${encodeURIComponent(String(req[%q]))}", name)
 	})
 }
+
+// shortcut: readEventsTS only parses what apic's own server emits ("\n" line
+// endings, "event: "/"data: " with one space, no id/retry); upgrade to the full
+// SSE grammar if the client ever targets other servers.
+//
+// readEventsTS parses a Server-Sent Events body into {event, data} frames.
+// Frames can arrive split across chunks, so it buffers until a blank line.
+// Its finally cancels the body, so a caller breaking out of a for-await
+// loop closes the connection. Emitted only when the contract has a
+// `stream:` route.
+const readEventsTS = `
+  async function* readEvents(res: Response): AsyncGenerator<{ event: string; data: string }> {
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) return;
+        buf += decoder.decode(value, { stream: true });
+        let end: number;
+        while ((end = buf.indexOf("\n\n")) >= 0) {
+          const frame = buf.slice(0, end);
+          buf = buf.slice(end + 2);
+          let event = "message";
+          const data: string[] = [];
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("event: ")) event = line.slice(7);
+            else if (line.startsWith("data: ")) data.push(line.slice(6));
+          }
+          yield { event, data: data.join("\n") };
+        }
+      }
+    } finally {
+      reader.cancel().catch(() => {});
+    }
+  }
+`

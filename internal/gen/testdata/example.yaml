@@ -55,6 +55,8 @@ groups:
             next_cursor: str
       - GET /posts/{id}:
           resp: Post
+      - GET /posts/{id}/events:
+          stream: Post
       - DELETE /posts/{id}:
       - GET /posts/{id}/comments:
           skip: [auth]

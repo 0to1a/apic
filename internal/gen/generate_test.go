@@ -342,3 +342,142 @@ groups:
 		}
 	}
 }
+
+// TestGenerate_StreamIntegration serves the generated `stream:` route over a
+// real HTTP server, behind an auth middleware that wraps the ResponseWriter
+// (with Unwrap, as well-behaved wrappers do), and checks event framing,
+// errors before and after the first event, and client disconnects.
+func TestGenerate_StreamIntegration(t *testing.T) {
+	dir := writeModule(t, generateExample(t))
+
+	const testSrc = `package gen
+
+import (
+	"bufio"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+type streamService struct {
+	Service
+	returned chan struct{}
+}
+
+func (s streamService) GetPostsByIDEvents(ctx context.Context, req *GetPostsByIDEventsRequest, send func(*Post) error) error {
+	switch req.ID {
+	case "missing":
+		return Error(NotFound, "no such post")
+	case "aborted":
+		if err := send(&Post{ID: "aborted", Title: req.Auth.Name}); err != nil {
+			return err
+		}
+		return Error(Aborted, "stopped")
+	case "forever":
+		defer close(s.returned)
+		if err := send(&Post{ID: "forever"}); err != nil {
+			return err
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	for _, title := range []string{"a", "b"} {
+		if err := send(&Post{ID: req.ID, Title: title}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type wrappedWriter struct{ http.ResponseWriter }
+
+func (w wrappedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func auth(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(wrappedWriter{w}, r.WithContext(WithAuth(r.Context(), User{ID: "u1", Name: "alice"})))
+	})
+}
+
+func pass(next http.Handler) http.Handler { return next }
+
+func newServer(t *testing.T, svc Service) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	if err := RegisterRoutes(mux, svc, Middlewares{Auth: auth, Ratelimit: pass, Admin: pass}); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func get(t *testing.T, srv *httptest.Server, path string) (*http.Response, string) {
+	t.Helper()
+	res, err := http.Get(srv.URL + path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	return res, string(body)
+}
+
+func TestStreamSendsEvents(t *testing.T) {
+	res, body := get(t, newServer(t, streamService{}), "/posts/p1/events")
+	if res.StatusCode != 200 || res.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("got %d %q", res.StatusCode, res.Header.Get("Content-Type"))
+	}
+	want := "data: {\"code\":0,\"status\":\"OK\",\"data\":{\"limit\":null,\"cursor\":null,\"id\":\"p1\",\"title\":\"a\"}}\n\n" +
+		"data: {\"code\":0,\"status\":\"OK\",\"data\":{\"limit\":null,\"cursor\":null,\"id\":\"p1\",\"title\":\"b\"}}\n\n"
+	if body != want {
+		t.Fatalf("body =\n%q\nwant\n%q", body, want)
+	}
+}
+
+func TestStreamErrorBeforeFirstEvent(t *testing.T) {
+	res, body := get(t, newServer(t, streamService{}), "/posts/missing/events")
+	if res.StatusCode != 404 || !strings.Contains(body, "NOT_FOUND") {
+		t.Fatalf("got %d %s, want a 404 NOT_FOUND envelope", res.StatusCode, body)
+	}
+}
+
+func TestStreamErrorAfterFirstEvent(t *testing.T) {
+	res, body := get(t, newServer(t, streamService{}), "/posts/aborted/events")
+	if res.StatusCode != 200 || !strings.Contains(body, "\"title\":\"alice\"") || !strings.HasSuffix(body, "event: error\ndata: {\"code\":10,\"status\":\"ABORTED\",\"message\":\"stopped\"}\n\n") {
+		t.Fatalf("got %d %q", res.StatusCode, body)
+	}
+}
+
+func TestStreamStopsWhenClientLeaves(t *testing.T) {
+	svc := streamService{returned: make(chan struct{})}
+	res, err := http.Get(newServer(t, svc).URL + "/posts/forever/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	line, err := bufio.NewReader(res.Body).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "data: ") {
+		t.Fatalf("first line = %q, %v; want an event before the client leaves (was it flushed?)", line, err)
+	}
+	res.Body.Close()
+	select {
+	case <-svc.returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("service method did not return after the client disconnected")
+	}
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "gen", "stream_integration_test.go"), []byte(testSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command("go", "test", "./...")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go test ./... failed: %v\n%s", err, out)
+	}
+}

@@ -9,6 +9,7 @@ type Service interface {
 	PostLogin(ctx context.Context, req *PostLoginRequest) (*PostLoginResponse, error)
 	GetPosts(ctx context.Context, req *GetPostsRequest) (*GetPostsResponse, error)
 	GetPostsByID(ctx context.Context, req *GetPostsByIDRequest) (*Post, error)
+	GetPostsByIDEvents(ctx context.Context, req *GetPostsByIDEventsRequest, send func(*Post) error) error
 	DeletePostsByID(ctx context.Context, req *DeletePostsByIDRequest) error
 	GetPostsByIDComments(ctx context.Context, req *GetPostsByIDCommentsRequest) (*GetPostsByIDCommentsResponse, error)
 

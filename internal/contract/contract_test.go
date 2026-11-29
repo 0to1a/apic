@@ -271,3 +271,35 @@ func TestParse_CronErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestParse_Stream(t *testing.T) {
+	const head = "version: 1\nservice: Service\ngroups:\n  - prefix: /\n    use: []\n    routes:\n"
+	tests := []struct {
+		name, route string
+		want        *Resp
+	}{
+		{"ref", "      - GET /events:\n          stream: Post\n", &Resp{Ref: "Post", Loc: Loc{Line: 8, Col: 19}}},
+		{"empty", "      - GET /events:\n          stream:\n", &Resp{Empty: true}},
+		{"absent", "      - GET /events:\n", nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := Parse([]byte(head + tt.route))
+			if err != nil {
+				t.Fatalf("Parse: %v", err)
+			}
+			got := c.Groups[0].Routes[0].Stream
+			if (got == nil) != (tt.want == nil) || (got != nil && got.Ref != tt.want.Ref) || (got != nil && got.Empty != tt.want.Empty) {
+				t.Fatalf("Stream = %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+
+	c, err := Parse([]byte(head + "      - GET /events:\n          stream:\n            msg: str!\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if s := c.Groups[0].Routes[0].Stream; s == nil || len(s.Fields) != 1 || s.Fields[0].Name != "msg" {
+		t.Fatalf("Stream = %+v, want one field \"msg\"", s)
+	}
+}

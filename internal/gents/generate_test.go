@@ -3,6 +3,8 @@ package gents
 import (
 	"flag"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/0to1a/apic/internal/contract"
@@ -49,5 +51,33 @@ func TestGenerate_Golden(t *testing.T) {
 	}
 	if string(want) != string(got) {
 		t.Errorf("output does not match golden. Run `go test ./internal/gents/... -update` if this change is expected.\n--- got ---\n%s", got)
+	}
+}
+
+// TestGenerate_StreamClient runs testdata/stream_client.test.ts against the
+// generated client with Node's built-in TypeScript support. Skipped when no
+// node on PATH can run .ts files directly (Node < 22.18 / 23.6).
+func TestGenerate_StreamClient(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not found")
+	}
+	if err := exec.Command("node", "-e", "process.exit(process.features.typescript ? 0 : 1)").Run(); err != nil {
+		t.Skip("node cannot run TypeScript directly")
+	}
+
+	dir := t.TempDir()
+	for name, src := range map[string]string{"api.ts": "testdata/example.ts", "stream_client.test.ts": "testdata/stream_client.test.ts"} {
+		data, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("node", "stream_client.test.ts")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("node stream_client.test.ts failed: %v\n%s", err, out)
 	}
 }
