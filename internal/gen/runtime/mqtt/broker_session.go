@@ -228,15 +228,16 @@ func (s *session) deliver(d delivery) bool {
 // deliverLocked queues d with s.mu held and returns what to log once s.mu is
 // released. QoS 0 goes straight to the connection and is refused when its
 // queue is full or the session is offline; retained replay instead waits in
-// the backlog, paced as the client reads, and so does any QoS 0 behind it.
-// QoS > 0 waits in pending until the send quota allows it. Over the held
-// limits (which count the backlog too), a connected client is disconnected
-// with 0x97 and d refused; an offline session, with nobody to disconnect,
+// the backlog, paced as the client reads, and so does any QoS 0 behind it,
+// within the same limits as the held messages. QoS > 0 waits in pending until
+// the send quota allows it. Over the held limits, a connected client is
+// disconnected with 0x97 and d refused; an offline session, with nobody to disconnect,
 // drops its oldest pending messages to make room (notes §9). Retained replay
 // over the limits is dropped instead, never a reason to disconnect.
 func (s *session) deliverLocked(d delivery) (ok bool, note string) {
-	over := func() bool {
-		return len(s.pending)+len(s.backlog) >= s.b.cfg.MaxQueued*heldPerQueued || s.held+s.backlogLen+d.size() > heldPerMaxPacket*int(s.b.cfg.MaxPacketSize)
+	maxN, maxBytes := s.b.cfg.MaxQueued*heldPerQueued, heldPerMaxPacket*int(s.b.cfg.MaxPacketSize)
+	over := func() bool { // unacknowledged QoS > 0 only: the backlog is not the client's to ack
+		return len(s.pending) >= maxN || s.held+d.size() > maxBytes
 	}
 	if d.qos == 0 {
 		if s.conn == nil {
@@ -249,7 +250,7 @@ func (s *session) deliverLocked(d delivery) (ok bool, note string) {
 			}
 			return true, ""
 		}
-		if over() {
+		if len(s.backlog) >= maxN || s.backlogLen+d.size() > maxBytes {
 			s.dropped++
 			if !s.backlogDrop {
 				s.backlogDrop = true

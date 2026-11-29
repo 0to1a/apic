@@ -883,3 +883,57 @@ func TestBroker_MaxSessions(t *testing.T) {
 	}
 	joinSession(t, b, "clean", true, 0)
 }
+
+// A client that doesn't read stalls the replay in the backlog: a live QoS 0
+// message waits behind it, and retained messages past the session's limits
+// are dropped and logged once, without disconnecting the client.
+func TestRoute_RetainedReplayBacklog(t *testing.T) {
+	log := &dispatchTestLog{}
+	b, err := NewBroker(BrokerConfig{Listen: "127.0.0.1:0", MaxQueued: 10, Logger: log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	ctx := context.Background()
+	big := make([]byte, 64<<10)
+	const n = 300 // 19 MiB: more than the session's 16 MiB and the kernel buffers
+	for i := range n {
+		b.Publish(ctx, "r/"+strconv.Itoa(i), big, 0, true)
+	}
+	c := joinAs(t, b, "c", Properties{})
+	sub(t, c, Properties{}, SubscribeFilter{Filter: "r/#"})
+	s := sessionOf(b, "c")
+	backlog := func() int {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return len(s.backlog)
+	}
+	waitFor(t, "a backlog", func() bool { return backlog() > 0 })
+	b.Publish(ctx, "r/live", []byte("live"), 0, false)
+	c.SetDeadline(time.Now().Add(20 * time.Second))
+	retained := 0
+	for {
+		p := recvType[*Publish](t, c)
+		if p.Topic == "r/live" {
+			break
+		}
+		if !p.Retain {
+			t.Fatalf("unexpected %q", p.Topic)
+		}
+		retained++
+	}
+	if backlog() != 0 {
+		t.Fatal("live message overtook the backlog")
+	}
+	if retained >= n || retained < n*3/4 {
+		t.Fatalf("%d retained received, want the 16 MiB budget's worth of %d", retained, n)
+	}
+	if got := log.count("not all sent"); got != 1 {
+		t.Fatalf("budget stop logged %d times, want once: %q", got, log.lines)
+	}
+	send(t, c, &Pingreq{}) // still connected: no 0x97
+	recvType[*Pingresp](t, c)
+}
