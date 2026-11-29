@@ -324,4 +324,141 @@ func TestMQTT(t *testing.T) {
 		t.Fatal("RunMQTT did not return after ctx was cancelled")
 	}
 }
+
+// TestMQTTNetwork drives the glue over real TCP with our own MQTT 5 client as
+// the device, in both modes: embedded (the app is the broker) and external
+// (the app is a client of a second embedded broker standing in for e.g.
+// Mosquitto).
+func TestMQTTNetwork(t *testing.T) {
+	t.Run("embedded", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		app, err := OpenMQTT(ctx, MQTTConfig{Listen: "127.0.0.1:0"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer app.Close()
+		exerciseMQTT(t, ctx, app, app.conn.(*mqtt.Broker).Addr().String())
+	})
+	t.Run("external", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		b, err := mqtt.NewBroker(mqtt.BrokerConfig{Listen: "127.0.0.1:0"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer b.Close()
+		addr := b.Addr().String()
+		app, err := OpenMQTT(ctx, MQTTConfig{URL: "tcp://" + addr})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer app.Close()
+		if _, ok := app.conn.(*mqtt.Client); !ok {
+			t.Fatalf("URL set but conn is %T, want *mqtt.Client", app.conn)
+		}
+		exerciseMQTT(t, ctx, app, addr)
+	})
+}
+
+// exerciseMQTT runs app's RunMQTT and talks to it through network clients of
+// the broker at addr.
+func exerciseMQTT(t *testing.T, ctx context.Context, app *MQTT, addr string) {
+	svc := &mqttService{got: make(chan *DevicesByIDTelemetryMessage, 100)}
+	log := &logs{}
+	runCtx, stop := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- RunMQTT(runCtx, app, svc, WithLogger(log)) }()
+	defer func() {
+		stop()
+		if err := <-done; err != nil {
+			t.Errorf("RunMQTT = %v", err)
+		}
+	}()
+
+	dev, err := mqtt.Dial(ctx, mqtt.ClientConfig{URL: "tcp://" + addr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dev.Close()
+	publish := func(topic, payload string) {
+		t.Helper()
+		// QoS 1: nil means the server acknowledged it.
+		if err := dev.Publish(ctx, topic, []byte(payload), 1, false); err != nil {
+			t.Fatalf("publish %s %s: %v", topic, payload, err)
+		}
+	}
+
+	// RunMQTT subscribes asynchronously: publish until the first one arrives.
+	var first *DevicesByIDTelemetryMessage
+	for first == nil {
+		publish("devices/42/telemetry", "{\"temp\":21.5,\"battery\":90}")
+		select {
+		case first = <-svc.got:
+		case <-time.After(20 * time.Millisecond):
+		case <-ctx.Done():
+			t.Fatal("RunMQTT never delivered a network message")
+		}
+	}
+	if first.ID != "42" || first.Temp != 21.5 || first.Battery == nil || *first.Battery != 90 {
+		t.Fatalf("first = %+v", first)
+	}
+
+	// Bad payloads are logged, acked and dropped; each topic keeps flowing.
+	// A space/unicode level is a valid string parameter, passed verbatim.
+	const odd = "devices/dev 42 é/telemetry"
+	publish("devices/42/telemetry", "{")
+	publish("devices/42/telemetry", "{\"battery\":1}")
+	publish(odd, "{\"temp\":")
+	publish(odd, "{\"temp\":3}")
+	publish("devices/42/telemetry", "{\"temp\":4}")
+	seen := map[string]float64{}
+	for seen["42"] != 4 || seen["dev 42 é"] != 3 {
+		select {
+		case msg := <-svc.got:
+			if msg.Temp == 21.5 { // a late duplicate from the retry loop
+				continue
+			}
+			if want := map[string]float64{"42": 4, "dev 42 é": 3}[msg.ID]; msg.Temp != want || seen[msg.ID] != 0 {
+				t.Fatalf("unexpected message %+v", msg)
+			}
+			seen[msg.ID] = msg.Temp
+		case <-ctx.Done():
+			t.Fatalf("messages after bad payloads not delivered; got %v\nlog:\n%s", seen, log)
+		}
+	}
+	for _, want := range []string{"devices/42/telemetry: dropped message: INVALID_ARGUMENT: invalid JSON", "body.temp", odd + ": dropped message: INVALID_ARGUMENT: invalid JSON"} {
+		if !strings.Contains(log.String(), want) {
+			t.Errorf("log missing %q:\n%s", want, log)
+		}
+	}
+
+	// PublishX reaches a network subscriber.
+	sub, err := mqtt.Dial(ctx, mqtt.ClientConfig{URL: "tcp://" + addr})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Close()
+	cmds := make(chan *mqtt.Message, 1)
+	if err := sub.Subscribe(ctx, "devices/+/command", 1, func(_ context.Context, msg *mqtt.Message) error {
+		cmds <- msg
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.PublishDevicesByIDCommand(ctx, &DevicesByIDCommandMessage{ID: "42", Cmd: "reboot", Args: []string{"now"}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case c := <-cmds:
+		if c.Topic != "devices/42/command" || string(c.Payload) != "{\"cmd\":\"reboot\",\"args\":[\"now\"]}" || c.QoS != 1 {
+			t.Fatalf("command = %s %s qos %d", c.Topic, c.Payload, c.QoS)
+		}
+	case <-ctx.Done():
+		t.Fatal("command not received by the network subscriber")
+	}
+}
 `
