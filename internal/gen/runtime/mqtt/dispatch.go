@@ -3,6 +3,7 @@ package mqtt
 import (
 	"context"
 	"errors"
+	"fmt"
 	"hash/fnv"
 	"io"
 	"log"
@@ -50,14 +51,15 @@ type dispatchTicket struct {
 }
 
 // newDispatcher starts workers goroutines (at least one), each with a queue of
-// queue messages. A nil log uses log.Default().
+// queue messages (a negative queue counts as 0). A nil log uses log.Default().
+// A Handler panic is recovered and logged like a returned error.
 func newDispatcher(workers, queue int, h Handler, l Logger) *dispatcher {
 	if l == nil {
 		l = log.Default()
 	}
 	d := &dispatcher{h: h, log: l, queues: make([]chan dispatchJob, max(workers, 1))}
 	for i := range d.queues {
-		d.queues[i] = make(chan dispatchJob, queue)
+		d.queues[i] = make(chan dispatchJob, max(queue, 0))
 		d.wg.Add(1)
 		go d.work(d.queues[i])
 	}
@@ -120,11 +122,22 @@ func (d *dispatcher) close() {
 func (d *dispatcher) work(q chan dispatchJob) {
 	defer d.wg.Done()
 	for j := range q {
-		if err := d.h(j.ctx, j.m); err != nil {
+		if err := d.handle(j); err != nil {
 			d.log.Printf("mqtt: handler for topic %q: %v", j.m.Topic, err)
 		}
 		d.finish(j.ticket, true)
 	}
+}
+
+// handle runs the Handler for one message, turning a panic into an error so
+// the worker, its queue and the pending done callbacks survive.
+func (d *dispatcher) handle(j dispatchJob) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return d.h(j.ctx, j.m)
 }
 
 // finish marks t finished and calls every done callback at the head of the

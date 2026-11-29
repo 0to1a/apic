@@ -295,3 +295,79 @@ func TestDispatch_CloseDrains(t *testing.T) {
 		t.Fatal("submit after close succeeded")
 	}
 }
+
+func TestDispatch_HandlerPanicRecovered(t *testing.T) {
+	log := &dispatchTestLog{}
+	var mu sync.Mutex
+	var handled []string
+	h := func(ctx context.Context, m *Message) error {
+		if string(m.Payload) == "panic" {
+			panic("kaboom")
+		}
+		mu.Lock()
+		handled = append(handled, string(m.Payload))
+		mu.Unlock()
+		return nil
+	}
+	d := newDispatcher(1, 4, h, log)
+	var order dispatchDoneOrder
+	for i, p := range []string{"ok1", "panic", "ok2"} {
+		if err := d.submit(context.Background(), &Message{Topic: "a", Payload: []byte(p)}, order.done(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.close()
+	if ids := order.get(); fmt.Sprint(ids) != "[0 1 2]" {
+		t.Fatalf("done order = %v, want [0 1 2]", ids)
+	}
+	if fmt.Sprint(handled) != "[ok1 ok2]" {
+		t.Fatalf("handled = %v, want [ok1 ok2]", handled)
+	}
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	if len(log.lines) != 1 || !strings.Contains(log.lines[0], "kaboom") || !strings.Contains(log.lines[0], `"a"`) {
+		t.Fatalf("log = %q, want one line with topic and panic value", log.lines)
+	}
+}
+
+func TestDispatch_MixedNilDone(t *testing.T) {
+	const workers = 4
+	ta, tb := dispatchTopicsOnDistinctWorkers(t, workers)
+	releaseA := make(chan struct{})
+	h := func(ctx context.Context, m *Message) error {
+		if m.Topic == ta {
+			<-releaseA
+		}
+		return nil
+	}
+	d := newDispatcher(workers, 8, h, &dispatchTestLog{})
+	var order dispatchDoneOrder
+	submit := func(topic string, done func()) {
+		if err := d.submit(context.Background(), &Message{Topic: topic}, done); err != nil {
+			t.Fatal(err)
+		}
+	}
+	submit(tb, nil) // untracked
+	submit(ta, order.done(1))
+	submit(tb, nil) // untracked, behind a pending done
+	submit(tb, order.done(2))
+	time.Sleep(20 * time.Millisecond)
+	if ids := order.get(); len(ids) != 0 {
+		t.Fatalf("done fired before earlier tracked message finished: %v", ids)
+	}
+	close(releaseA)
+	d.close()
+	if ids := order.get(); fmt.Sprint(ids) != "[1 2]" {
+		t.Fatalf("done order = %v, want [1 2]", ids)
+	}
+}
+
+func TestDispatch_NegativeQueue(t *testing.T) {
+	d := newDispatcher(-1, -5, func(ctx context.Context, m *Message) error { return nil }, nil)
+	done := make(chan struct{})
+	if err := d.submit(context.Background(), &Message{Topic: "a"}, func() { close(done) }); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	d.close()
+}
