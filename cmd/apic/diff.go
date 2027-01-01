@@ -11,33 +11,63 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/0to1a/apic/internal/gents"
+	"github.com/0to1a/apic/internal/ir"
 )
 
 func newDiffCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "diff",
-		Short: "Check whether the generated package is up to date with apic.yaml",
+		Short: "Check whether the generated output is up to date with apic.yaml",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runDiff(".", cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
 	}
 }
 
-// runDiff regenerates the gen/ package in memory and compares it byte for
-// byte against what's on disk in the contract's out directory. It never
-// touches service.go (the stub file) — that file is out of scope for this
-// check entirely.
+// runDiff regenerates every output in memory and compares it byte for byte
+// against what's on disk. It never touches service.go (the stub file) — that
+// file is out of scope for this check entirely.
 func runDiff(dir string, stdout, stderr io.Writer) error {
 	c, resolved, err := loadAndResolve(dir, stderr)
 	if err != nil {
 		return err
 	}
 
-	out := outDir(dir, c)
-	files, err := generateGo(dir, out, resolved, stderr)
+	var diffs []string
+	if wantsGo(c) {
+		if diffs, err = diffGo(dir, outDir(dir, c), resolved, stderr); err != nil {
+			return err
+		}
+	}
+	single, err := generateSingleFiles(dir, c, resolved)
 	if err != nil {
 		return err
+	}
+	for _, f := range single {
+		if got, readErr := os.ReadFile(f.path); readErr != nil {
+			diffs = append(diffs, f.path+" (missing)")
+		} else if !bytes.Equal(got, f.content) {
+			diffs = append(diffs, f.path+" (modified)")
+		}
+	}
+
+	if len(diffs) == 0 {
+		fmt.Fprintln(stdout, "up to date")
+		return nil
+	}
+	sort.Strings(diffs)
+	for _, name := range diffs {
+		fmt.Fprintf(stderr, "%s: out of date\n", name)
+	}
+	return fmt.Errorf("generated output is out of date with apic.yaml (%d file(s))", len(diffs))
+}
+
+// diffGo lists the files of the Go package in out that are missing, modified
+// or no longer generated.
+func diffGo(dir, out string, resolved *ir.ContractIR, stderr io.Writer) ([]string, error) {
+	files, err := generateGo(dir, out, resolved, stderr)
+	if err != nil {
+		return nil, err
 	}
 
 	var names []string
@@ -80,27 +110,5 @@ func runDiff(dir string, stdout, stderr io.Writer) error {
 		}
 	}
 
-	if c.TS != "" {
-		wantTS, err := gents.Generate(resolved)
-		if err != nil {
-			fmt.Fprintf(stderr, "generate: %v\n", err)
-			return fmt.Errorf("generate failed")
-		}
-		ts := tsPath(dir, c)
-		if gotTS, readErr := os.ReadFile(ts); readErr != nil {
-			diffs = append(diffs, ts+" (missing)")
-		} else if !bytes.Equal(gotTS, wantTS) {
-			diffs = append(diffs, ts+" (modified)")
-		}
-	}
-
-	if len(diffs) == 0 {
-		fmt.Fprintln(stdout, "up to date")
-		return nil
-	}
-	sort.Strings(diffs)
-	for _, name := range diffs {
-		fmt.Fprintf(stderr, "%s: out of date\n", name)
-	}
-	return fmt.Errorf("%s is out of date with apic.yaml (%d file(s))", out, len(diffs))
+	return diffs, nil
 }

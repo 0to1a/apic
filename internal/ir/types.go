@@ -37,6 +37,7 @@ type FieldIR struct {
 	GoName      string // Go field name, e.g. "NextCursor"
 	Type        GoType
 	Pointer     bool   // optional scalar fields are pointers; slices never are
+	Optional    bool   // declared without "!"; unlike Pointer, also set for slices
 	Source      Source // "" for a plain (non-request) struct field
 	SourceName  string // original name for path/query/header/json; middleware name for ctx
 	CtxKeyConst string // set only when Source == SourceCtx: the context key constant to read

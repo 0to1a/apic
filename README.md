@@ -50,7 +50,7 @@ lines of YAML instead of a few files of plumbing.
 
 5. **Keep contract and code in sync** with `apic diff`, which regenerates in memory
    and exits non-zero if the checked-in `gen/` package (and, if declared, the `ts:`
-   client file) has drifted from `apic.yaml` — useful as a CI check.
+   and `blood:` files) has drifted from `apic.yaml` — useful as a CI check.
 
 6. **Optionally generate a TypeScript client** by adding `ts: path/to/api.ts` to
    `apic.yaml`. This writes one dependency-free `.ts` file: an interface per type
@@ -58,6 +58,18 @@ lines of YAML instead of a few files of plumbing.
    and `createClient({ baseUrl, headers, onError })` returning one method per
    route (`getProfile`, `putProfile`, ...) that builds the URL/query/headers,
    sends the JSON body, and throws `ApiError` on a non-2xx response.
+
+7. **Optionally generate Blood** by adding `blood: server/api.blood` to `apic.yaml`.
+   This writes one file, whose name is its namespace (`api`), with:
+   - a `@derive(std.Json)` struct per type and inline response. A request becomes
+     `<Name>Body`, `<Name>Query` and `<Name>Header`, as far as the route has them;
+   - `enum Operation`, one variant per route. A `match` on it without `_` does not
+     compile until every route has a handler;
+   - `routes()`, with the operation, method, path and middleware names of each route.
+
+   Binding, the error envelope and the handlers are yours to write; the file needs
+   Blood's `http` package. With `blood:` set, Go is only generated when `out:` is set
+   too. `crons:` and `mqtt:` have Go output only, and are refused without it.
 
 ### Generated runtime
 
@@ -421,8 +433,8 @@ full design/validation rules (§5.6).
 |---|---|
 | `apic` | Bootstrap + generate in one step (init if `apic.yaml` is missing, then generate). |
 | `apic init` | Write a starter `apic.yaml` (`--force` to overwrite). |
-| `apic generate` | Parse, validate, and regenerate the `gen/` package (`--stubs` to also scaffold `service.go`). |
-| `apic diff` | Check whether `gen/` (and the `ts:` file, if declared) is up to date with `apic.yaml`; non-zero exit on drift. |
+| `apic generate` | Parse, validate, and regenerate the `gen/` package and the `ts:` and `blood:` files (`--stubs` to also scaffold `service.go`). |
+| `apic diff` | Check whether `gen/` (and the `ts:` and `blood:` files, if declared) is up to date with `apic.yaml`; non-zero exit on drift. |
 
 ## License
 

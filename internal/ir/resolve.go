@@ -55,6 +55,7 @@ func resolveFields(fields contract.Fields, types map[string]contract.TypeDef, so
 			GoName:     toPascalCase(f.Name),
 			Type:       goType,
 			Pointer:    !required && goType.Kind != "slice",
+			Optional:   !required,
 			Source:     source,
 			SourceName: f.Name,
 		})

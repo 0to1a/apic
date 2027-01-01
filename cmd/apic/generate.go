@@ -11,6 +11,7 @@ import (
 
 	"github.com/0to1a/apic/internal/contract"
 	"github.com/0to1a/apic/internal/gen"
+	"github.com/0to1a/apic/internal/genblood"
 	"github.com/0to1a/apic/internal/gents"
 	"github.com/0to1a/apic/internal/ir"
 )
@@ -19,7 +20,7 @@ func newGenerateCmd() *cobra.Command {
 	var stubs bool
 	cmd := &cobra.Command{
 		Use:   "generate",
-		Short: "Generate the gen/ package from apic.yaml",
+		Short: "Generate the Go, TypeScript and Blood output of apic.yaml",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runGenerate(".", stubs, cmd.OutOrStdout(), cmd.ErrOrStderr())
 		},
@@ -59,7 +60,7 @@ func loadAndResolve(dir string, stderr io.Writer) (*contract.Contract, *ir.Contr
 	}
 
 	out := outDir(dir, c)
-	if filepath.Clean(out) == filepath.Clean(dir) {
+	if wantsGo(c) && filepath.Clean(out) == filepath.Clean(dir) {
 		return nil, nil, fmt.Errorf("out: %q must not be the same directory as apic.yaml — generated files would collide with service.go and apic.yaml itself", c.Out)
 	}
 
@@ -67,6 +68,14 @@ func loadAndResolve(dir string, stderr io.Writer) (*contract.Contract, *ir.Contr
 		if ts := tsPath(dir, c); filepath.Clean(ts) == filepath.Clean(path) {
 			return nil, nil, fmt.Errorf("ts: %q must not be the same file as apic.yaml", c.TS)
 		}
+	}
+	if c.Blood != "" {
+		if _, err := genblood.Namespace(c.Blood); err != nil {
+			return nil, nil, err
+		}
+	}
+	if !wantsGo(c) && (len(c.Crons) > 0 || len(c.MQTT.Subscribe) > 0 || len(c.MQTT.Publish) > 0) {
+		return nil, nil, fmt.Errorf("crons: and mqtt: only have Go output — add out: to generate it, or remove them")
 	}
 
 	return c, resolved, nil
@@ -87,6 +96,42 @@ func outDir(dir string, c *contract.Contract) string {
 // "don't generate TS at all".
 func tsPath(dir string, c *contract.Contract) string {
 	return filepath.Join(dir, c.TS)
+}
+
+// wantsGo reports whether the contract asks for the Go package. It always
+// does, except when blood: is set and out: is not.
+func wantsGo(c *contract.Contract) bool {
+	return c.Out != "" || c.Blood == ""
+}
+
+// outputFile is one generated file outside the Go package.
+type outputFile struct {
+	path    string
+	content []byte
+}
+
+// generateSingleFiles renders the ts: and blood: files the contract declares.
+func generateSingleFiles(dir string, c *contract.Contract, resolved *ir.ContractIR) ([]outputFile, error) {
+	var files []outputFile
+	if c.TS != "" {
+		content, err := gents.Generate(resolved)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, outputFile{tsPath(dir, c), content})
+	}
+	if c.Blood != "" {
+		namespace, err := genblood.Namespace(c.Blood)
+		if err != nil {
+			return nil, err
+		}
+		content, err := genblood.Generate(resolved, namespace)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, outputFile{filepath.Join(dir, c.Blood), content})
+	}
+	return files, nil
 }
 
 // generateGo runs gen.Generate, passing the output package's import path
@@ -152,19 +197,49 @@ func cleanMQTTDir(out string, files map[string][]byte, stderr io.Writer) error {
 }
 
 // runGenerate implements `apic generate`: parse, validate, resolve, then
-// write the generated package to the contract's out directory.
+// write every output the contract asks for. Everything is rendered before
+// the first file is written.
 func runGenerate(dir string, stubs bool, stdout, stderr io.Writer) error {
 	c, resolved, err := loadAndResolve(dir, stderr)
 	if err != nil {
 		return err
 	}
+	if stubs && !wantsGo(c) {
+		return fmt.Errorf("--stubs writes a Go service — add out: to generate Go")
+	}
 
+	single, err := generateSingleFiles(dir, c, resolved)
+	if err != nil {
+		return err
+	}
 	out := outDir(dir, c)
+	if wantsGo(c) {
+		if err := writeGo(dir, out, resolved, stdout, stderr); err != nil {
+			return err
+		}
+	}
+	for _, f := range single {
+		if err := os.MkdirAll(filepath.Dir(f.path), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(f.path, f.content, 0o644); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "generated %s\n", f.path)
+	}
+
+	if stubs {
+		return writeStubs(dir, out, resolved, stdout)
+	}
+	return nil
+}
+
+// writeGo generates the Go package and writes it to out.
+func writeGo(dir, out string, resolved *ir.ContractIR, stdout, stderr io.Writer) error {
 	files, err := generateGo(dir, out, resolved, stderr)
 	if err != nil {
 		return err
 	}
-
 	for name, content := range files {
 		path := filepath.Join(out, name)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -178,27 +253,5 @@ func runGenerate(dir string, stubs bool, stdout, stderr io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(stdout, "generated %d files in %s/\n", len(files), out)
-
-	if c.TS != "" {
-		tsContent, err := gents.Generate(resolved)
-		if err != nil {
-			fmt.Fprintf(stderr, "generate: %v\n", err)
-			return fmt.Errorf("generate failed")
-		}
-		ts := tsPath(dir, c)
-		if err := os.MkdirAll(filepath.Dir(ts), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(ts, tsContent, 0o644); err != nil {
-			return err
-		}
-		fmt.Fprintf(stdout, "generated %s\n", ts)
-	}
-
-	if stubs {
-		if err := writeStubs(dir, out, resolved, stdout); err != nil {
-			return err
-		}
-	}
 	return nil
 }

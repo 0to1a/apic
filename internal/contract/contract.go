@@ -100,6 +100,7 @@ type Contract struct {
 	Service     string
 	Out         string // output directory for generated files; CLI-only. Empty means "no out: key was present" — cmd/apic applies the "gen/" default, not this package.
 	TS          string // path to a single generated TypeScript client file; CLI-only. Empty means "don't generate TS at all" — unlike Out, there is no default.
+	Blood       string // path to a single generated Blood file; CLI-only. Empty means "don't generate Blood". Set without Out, it also means "don't generate Go".
 	Middlewares []Middleware
 	Types       []TypeDef
 	Crons       []Cron
@@ -136,6 +137,8 @@ func Parse(data []byte) (*Contract, error) {
 			c.Out = val.Value
 		case "ts":
 			c.TS = val.Value
+		case "blood":
+			c.Blood = val.Value
 		case "middlewares":
 			c.Middlewares, err = parseMiddlewares(val)
 		case "types":
